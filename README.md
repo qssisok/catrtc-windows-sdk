@@ -10,7 +10,7 @@
 
 ~~~powershell
 if (!(Test-Path .\nuget.config)) { dotnet new nugetconfig }
-dotnet nuget add source https://qssisok.github.io/CatRTCKit/nuget/index.json --name CatRTC --configfile .\nuget.config
+dotnet nuget add source https://qssisok.github.io/catrtc-ios-sdk/nuget/index.json --name CatRTC --configfile .\nuget.config
 dotnet add package Keke.CatRTC.Net --version 1.0.1
 ~~~
 
@@ -102,4 +102,4 @@ Windows x64 自动测试用延迟和反射路径模拟外放回声，分别测�
 2. 改用有效的在线会话配置。需要确认开闭麦结果时，使用具体类型 `CatRtcEngine` 的 `SetMicrophoneMutedAsync`。兼容接口 `SetMuteLocalAudioStream` 不返回异步结果。注入网关后无需重复手工上报。
 3. ASIO、WASAPI 独占、进程内录、伴奏及音效混音仅限独立组件的本地离线处理，未接入在线房间。房间引擎的相关兼容接口可能返回 `CatErrorCode.Unsupported`、`false` 或不执行操作。
 
-[三端接入与版本说明](https://qssisok.github.io/CatRTCKit/) · [提交问题](https://github.com/qssisok/catrtc-windows-sdk/issues)
+[三端接入与版本说明](https://qssisok.github.io/catrtc-ios-sdk/) · [提交问题](https://github.com/qssisok/catrtc-windows-sdk/issues)
