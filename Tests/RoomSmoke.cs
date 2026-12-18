@@ -137,11 +137,13 @@ internal static class RoomSmoke
         public ValueTask DisposeAsync() => Engine.DisposeAsync();
     }
 
-    private sealed class TestAudio(int frequency, int expectedFrequency) : IRoomAudio
+    internal sealed class TestAudio(int frequency, int expectedFrequency, bool echoCancellation = false,
+        short[]? voice = null) : IRoomAudio
     {
         private readonly CatRoomAudio.RoomPlayout _output = new();
         private readonly CancellationTokenSource _stop = new();
-        private volatile Action<short[]>? _send;
+        private readonly object _captureGate = new();
+        private Action<short[]>? _send;
         private Task? _pump;
         private long _recognized;
         private int _level = -1;
@@ -149,6 +151,7 @@ internal static class RoomSmoke
         public long Recognized => Interlocked.Read(ref _recognized);
         private volatile bool _started;
         public bool Capturing => _started;
+        public bool AecEnabled => _started && _output.Echo is { Active: true };
         public bool Playing => _pump is { IsCompleted: false };
         public string? Input => null;
         public string? Route => null;
@@ -156,11 +159,25 @@ internal static class RoomSmoke
         public int? SampleRateHz => null;
 
         public void StartPlayback(string? deviceId = null) => _pump ??= Task.Run(PumpAsync);
-        public void StartCapture(Action<short[]> sendFrame, string? deviceId = null) => _send = sendFrame;
+        public void StartCapture(Action<short[]> sendFrame, CatAudioProfile profile, string? deviceId = null)
+        {
+            lock (_captureGate)
+            {
+                if (echoCancellation && RoomEchoCanceller.ShouldEnable(profile, "speaker"))
+                    _output.Echo = new RoomEchoCanceller();
+                _send = sendFrame;
+            }
+        }
         public void StopCapture()
         {
-            _send = null;
-            _started = false;
+            lock (_captureGate)
+            {
+                _send = null;
+                _started = false;
+                _output.Echo?.Dispose();
+                _output.Echo = null;
+                Interlocked.Exchange(ref _level, -1);
+            }
         }
         public void PushRemote(string trackId, ReadOnlySpan<short> samples) => _output.Push(trackId, samples);
         public void RemoveRemote(string trackId) => _output.Remove(trackId);
@@ -180,19 +197,38 @@ internal static class RoomSmoke
             var signal = new short[480];
             for (int i = 0; i < signal.Length; ++i)
                 signal[i] = (short)(7200 * Math.Sin(Math.Tau * frequency * i / 48000));
-            int level = CatRoomAudio.Level(signal);
+            var capture = new short[480];
             var output = new byte[960];
+            // Optional acoustic fixture: feed the delayed speaker mix back to
+            // the microphone only, without claiming any physical audio route.
+            var delay = new short[6 * 480];
+            int head = 0, sample = 0;
             var watch = Stopwatch.StartNew();
             long due = 0;
             while (!_stop.IsCancellationRequested)
             {
-                if (_send is { } push)
-                {
-                    _started = true;
-                    push(signal);
-                    Interlocked.Exchange(ref _level, level);
-                }
                 _output.Read(output, 0, output.Length);
+                lock (_captureGate)
+                {
+                    if (_send is { } push)
+                    {
+                        for (int i = 0; i < capture.Length; ++i)
+                        {
+                            double near = voice is { Length: > 0 } ? voice[sample++ % voice.Length] : signal[i];
+                            double echo = echoCancellation ? delay[head + i] * 0.35 : 0;
+                            capture[i] = (short)Math.Clamp(near + echo, short.MinValue, short.MaxValue);
+                        }
+                        _output.Echo?.ProcessCapture(capture);
+                        _started = true;
+                        push(capture);
+                        int level = CatRoomAudio.Level(capture);
+                        int old = Volatile.Read(ref _level);
+                        while (level > old && Interlocked.CompareExchange(ref _level, level, old) != old)
+                            old = Volatile.Read(ref _level);
+                    }
+                }
+                Buffer.BlockCopy(output, 0, delay, head * sizeof(short), output.Length);
+                head = (head + capture.Length) % delay.Length;
                 if (IsRemoteTone(output)) Interlocked.Increment(ref _recognized);
                 // Compensate for coarse Windows timer resolution without accumulating audio latency.
                 due = Math.Max(due + 10, watch.ElapsedMilliseconds - 20);

@@ -4,13 +4,14 @@ namespace Keke.CatRTC.Net.Audio;
 internal interface IRoomAudio : IDisposable
 {
     bool Capturing { get; }
+    bool AecEnabled { get; }
     bool Playing { get; }
     string? Input { get; }
     string? Route { get; }
     string? Mode { get; }
     int? SampleRateHz { get; }
     void StartPlayback(string? deviceId = null);
-    void StartCapture(Action<short[]> sendFrame, string? deviceId = null);
+    void StartCapture(Action<short[]> sendFrame, CatAudioProfile profile, string? deviceId = null);
     void StopCapture();
     void PushRemote(string trackId, ReadOnlySpan<short> samples);
     void RemoveRemote(string trackId);

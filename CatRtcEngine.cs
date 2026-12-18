@@ -358,7 +358,7 @@ public sealed class CatRtcEngine : ICatRtcEngine
             }
             s.Mic!.Unmute();
             s.Pump = new CapturePump(s.Input!, _ => Fail(s, CatErrorCode.AudioDeviceBusy, "send_failed"));
-            s.Audio.StartCapture(s.Pump.Enqueue, _inputId);
+            s.Audio.StartCapture(s.Pump.Enqueue, s.Config.AudioProfile, _inputId);
             // WASAPI starts asynchronously. Wait for actual PCM, including legitimate digital silence.
             bool started = await s.Pump.FirstFrame.WaitAsync(TimeSpan.FromSeconds(3), s.Life.Token).ConfigureAwait(false);
             if (!started || !Valid() || !Allowed(local.Permissions) || !s.Sending)
@@ -490,7 +490,7 @@ public sealed class CatRtcEngine : ICatRtcEngine
                     AudioMode: s.Audio.Mode, Input: s.Audio.Input, Route: s.Audio.Route, SampleRateHz: s.Audio.SampleRateHz,
                     DecodedFrames: levels.Sum(x => x.Frames), DecodedLevel: levels.Max(x => x.Level),
                     RenderedFrames: meter.RenderedFrames, RenderedLevel: meter.RenderedLevel,
-                    AecEnabled: published != null ? false : null);
+                    AecEnabled: published != null ? s.Audio.AecEnabled : null);
             }
             finally { _control.Release(); }
 

@@ -25,6 +25,7 @@ public static class CatRtcNetSpecTests
         VerifyVoice80HzHpfAndStudioDirectBypass();
         VerifyAes128GcmFrameCryptorAndSdpRewriter();
         VerifyRoomPlayout();
+        EchoCancellationTests.Run();
         VerifyRtpCounters();
         await VerifyGatewayAsync().ConfigureAwait(false);
         await VerifyRejectedJoinAsync().ConfigureAwait(false);

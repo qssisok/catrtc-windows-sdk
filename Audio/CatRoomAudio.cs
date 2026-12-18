@@ -7,7 +7,7 @@ namespace Keke.CatRTC.Net.Audio;
 /// <summary>Room media uses independent WASAPI clients. Listening never opens the microphone.</summary>
 internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
 {
-    private const int FrameLength = 480;
+    private const int FrameLength = RoomEchoCanceller.FrameLength;
     private readonly object _lifecycle = new();
     private readonly RoomPlayout _playout = new();
     private volatile WasapiCapture? _capture;
@@ -18,6 +18,7 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
     private int _micLevel = -1;
 
     public bool Capturing => _capture?.CaptureState == CaptureState.Capturing;
+    public bool AecEnabled => Capturing && Playing && _playout.Echo is { Active: true };
     public bool Playing => _output?.PlaybackState == PlaybackState.Playing;
     public string? Input => Capturing ? _input : null;
     public string? Route => Playing ? _route : null;
@@ -96,7 +97,7 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
 
     /// <summary>Each mono PCM16 buffer is valid only for the duration of sendFrame.
     /// Enqueue a copy without waiting for network or performing lifecycle calls on the audio thread.</summary>
-    public void StartCapture(Action<short[]> sendFrame, string? deviceId = null)
+    public void StartCapture(Action<short[]> sendFrame, CatAudioProfile profile, string? deviceId = null)
     {
         ArgumentNullException.ThrowIfNull(sendFrame);
         lock (_lifecycle)
@@ -114,6 +115,8 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
                 var capture = new WasapiCapture(device, true, 20);
                 _capture = capture;
                 capture.WaveFormat = new WaveFormat(48000, 16, 1);
+                var echo = RoomEchoCanceller.ShouldEnable(profile, _route) ? new RoomEchoCanceller() : null;
+                _playout.Echo = echo;
                 capture.RecordingStopped += DeviceStopped;
                 capture.DataAvailable += (_, data) =>
                 {
@@ -126,6 +129,7 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
                         filled += n;
                         if (filled != FrameLength) continue;
                         filled = 0;
+                        echo?.ProcessCapture(frame);
                         int level = Level(frame);
                         int old = Volatile.Read(ref _micLevel);
                         while (level > old && Interlocked.CompareExchange(ref _micLevel, level, old) != old)
@@ -165,9 +169,16 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
             var capture = _capture;
             _capture = null;
             if (capture is null) return;
+            var echo = _playout.Echo;
+            _playout.Echo = null;
             capture.RecordingStopped -= DeviceStopped;
-            capture.Dispose();
-            Interlocked.Exchange(ref _micLevel, -1);
+            // Dispose joins NAudio's capture thread before releasing its DSP state.
+            try { capture.Dispose(); }
+            finally
+            {
+                echo?.Dispose();
+                Interlocked.Exchange(ref _micLevel, -1);
+            }
         }
     }
 
@@ -227,6 +238,7 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
     internal sealed class RoomPlayout : IWaveProvider
     {
         private readonly Dictionary<string, TrackQueue> _tracks = new(StringComparer.Ordinal);
+        internal volatile RoomEchoCanceller? Echo;
         private bool _muted, _callback;
         private int? _peak;
         private long _frames;
@@ -278,6 +290,8 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
         public int Read(byte[] buffer, int offset, int count)
         {
             var output = MemoryMarshal.Cast<byte, short>(buffer.AsSpan(offset, count));
+            var rendered = output;
+            var echo = Echo;
             Span<int> mix = stackalloc int[FrameLength];
             lock (_tracks)
             {
@@ -298,6 +312,8 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
                     output = output[block.Length..];
                 }
             }
+            // Reference the post-mix, post-mute, saturated signal including zero padding.
+            echo?.Render(rendered);
             return count;
         }
 
