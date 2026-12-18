@@ -13,11 +13,11 @@ $file = "Keke.CatRTC.Net.1.0.0-alpha.1.nupkg"
 Invoke-WebRequest "$base/$file" -OutFile "$feed\$file"
 $hash = ((Invoke-RestMethod "$base/SHA256SUMS") -split '\s+')[0]
 if ((Get-FileHash "$feed\$file").Hash -ne $hash) { throw "校验失败" }
-dotnet nuget add source $feed.FullName --name CatRTC-local --configfile .\NuGet.Config
+dotnet nuget add source $feed.FullName --name CatRTC-local --configfile .\nuget.config
 dotnet add package Keke.CatRTC.Net --version 1.0.0-alpha.1
 ~~~
 
-首次使用本地源时先在项目目录执行 dotnet new nugetconfig。已有 NuGet.Config 时保留原文件，确保保留 nuget.org 以还原 NAudio。重复安装可跳过已配置的源。
+首次使用本地源时先在项目目录执行 dotnet new nugetconfig。已有 nuget.config 时保留原文件，确保保留 nuget.org 以还原 NAudio。重复安装可跳过已配置的源。
 
 ## 验证安装
 
