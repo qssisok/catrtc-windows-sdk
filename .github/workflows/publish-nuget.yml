@@ -23,7 +23,8 @@ jobs:
       - run: dotnet pack CatRTC.Net.csproj -c Release -o artifacts
       - name: Install the package in a consumer and run self-checks
         run: |
-          dotnet restore Tests/SelfChecks.csproj -s "$pwd/artifacts" -s https://api.nuget.org/v3/index.json
+          dotnet nuget add source "$pwd/artifacts" --name local-catrtc
+          dotnet restore Tests/SelfChecks.csproj
           dotnet run --project Tests/SelfChecks.csproj -c Release --no-restore
       - uses: actions/upload-artifact@v4
         with:
