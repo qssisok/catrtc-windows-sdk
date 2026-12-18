@@ -1,0 +1,12 @@
+.DS_Store
+bin/
+obj/
+target/
+.vs/
+.idea/
+.vscode/
+*.user
+*.suo
+*.dll
+*.pdb
+*.exe

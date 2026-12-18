@@ -1,0 +1,24 @@
+[package]
+name = "catrtc-ffi"
+version = "1.0.0-alpha.1"
+edition = "2021"
+description = "CatRTC Windows Native PCM C-ABI preview (catrtc_ffi.dll) for CatRTC.Net (.NET 8 P/Invoke)"
+
+[lib]
+name = "catrtc_ffi"
+crate-type = ["cdylib"]
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+aes-gcm = "0.10"
+pbkdf2 = "0.12"
+sha2 = "0.10"
+rand = "0.8"
+
+# 生产构建接入 LiveKit Rust WebRTC 核心时启用 feature = "livekit-webrtc"
+livekit = { version = "0.7", optional = true }
+
+[features]
+default = []
+livekit-webrtc = ["dep:livekit"]
