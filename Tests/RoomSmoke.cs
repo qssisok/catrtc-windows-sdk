@@ -73,11 +73,30 @@ internal static class RoomSmoke
             t.AudioLevel - t.RenderedLevel is >= 18 and <= 22, ct);
         Check(a.Engine.SetRemoteUserVolume(b.Uid, 100), "Restore default volume");
         await VerifyAsync(a, b, true, true, ct);
+        int remoteMutes = 0;
+        b.Engine.OnRemoteAudioMuted += (uid, muted) =>
+        {
+            if (uid == a.Uid && muted) Interlocked.Increment(ref remoteMutes);
+        };
+        for (int i = 0; i < 3; ++i)
+        {
+            a.Restored = false;
+            a.Device.StopCapture();
+            a.DeviceStopped!(new InvalidOperationException("interrupted endpoint"));
+            await UntilAsync(() => a.Restored, ct);
+            await VerifyAsync(a, b, true, true, ct);
+            Check(Volatile.Read(ref remoteMutes) == 0, "Endpoint repair changed track mute state");
+        }
+        Console.WriteLine("PASS UID mute, full reconnect, 25% contribution and three capture recoveries");
+        a.Restored = false;
         a.Device.StopCapture();
-        a.DeviceStopped!(new InvalidOperationException("interrupted endpoint"));
+        a.DeviceStopped!(new InvalidOperationException("interrupted before mute"));
+        Check(await a.Engine.SetMicrophoneMutedAsync(true).WaitAsync(ct), "Mute during recovery");
         await UntilAsync(() => a.Restored, ct);
+        await VerifyAsync(a, b, false, true, ct);
+        Check(await a.Engine.SetMicrophoneMutedAsync(false).WaitAsync(ct), "Explicit unmute after recovery");
         await VerifyAsync(a, b, true, true, ct);
-        Console.WriteLine("PASS UID mute, full reconnect, 25% contribution and capture recovery");
+        Console.WriteLine("PASS explicit mute during capture recovery persists");
         foreach (var (sender, listener) in new[] { (a, b), (b, a) })
         {
             Check(await sender.Engine.SetMicrophoneMutedAsync(true).WaitAsync(ct), "Mute");
@@ -152,7 +171,11 @@ internal static class RoomSmoke
                 if (state == CatRecoveryState.DeviceRestored) Restored = true;
             };
             Engine.OnMediaSample += sample => Last = sample;
-            Engine.OnConnectionFatalError += (code, _) => _fatal = code;
+            Engine.OnConnectionFatalError += (code, reason) =>
+            {
+                _fatal = code;
+                Console.WriteLine($"{Uid} fatal error {code} {reason}");
+            };
         }
 
         public async Task TakeSeatAsync(CancellationToken ct)

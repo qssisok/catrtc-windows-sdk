@@ -206,7 +206,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
             if (!Active()) return;
             if (e.Participant is RemoteParticipant && e.Publication.Source == Source.SourceMicrophone)
                 Notify(s, () => OnRemoteAudioMuted?.Invoke(e.Participant.Identity, true));
-            else if (e.Participant == room.LocalParticipant && s.Pump != null && e.Publication.IsMuted &&
+            else if (e.Participant == room.LocalParticipant && s.Pump is { Active: true } && e.Publication.IsMuted &&
                 ReferenceEquals(s.Published, e.Publication))
                 Revoke(s, false);
         };
@@ -373,10 +373,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                 return false;
             }
             s.Mic!.Unmute();
-            s.Pump = new CapturePump(s.Input!, _ => Fail(s, CatErrorCode.AudioDeviceBusy, "send_failed"));
-            s.Audio.StartCapture(s.Pump.Enqueue, s.Config.AudioProfile, _inputId);
-            // WASAPI starts asynchronously. Wait for actual PCM, including legitimate digital silence.
-            bool started = await s.Pump.FirstFrame.WaitAsync(TimeSpan.FromSeconds(3), s.Life.Token).ConfigureAwait(false);
+            bool started = await StartInputAsync(s, () => Valid() && Allowed(local.Permissions)).ConfigureAwait(false);
             if (!started || !Valid() || !Allowed(local.Permissions) || !s.Sending)
             {
                 await StopAsync(s, true).ConfigureAwait(false);
@@ -396,21 +393,34 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
         finally { _control.Release(); }
     }
 
-    private static async Task StopAsync(Session s, bool drop)
+    private async Task<bool> StartInputAsync(Session s, Func<bool> canStart)
+    {
+        s.Pump = new CapturePump(s.Input!, _ => Fail(s, CatErrorCode.AudioDeviceBusy, "send_failed"));
+        // Publish the pump first so a concurrent mute either blocks this pump or invalidates the intent.
+        if (!canStart()) return false;
+        s.Audio.StartCapture(s.Pump.Enqueue, s.Config.AudioProfile, _inputId);
+        // WASAPI starts asynchronously. Wait for actual PCM, including legitimate digital silence.
+        return await s.Pump.FirstFrame.WaitAsync(TimeSpan.FromSeconds(3), s.Life.Token).ConfigureAwait(false);
+    }
+
+    private static async Task StopInputAsync(Session s)
     {
         var pump = s.Pump;
         pump?.Block();
         s.Pump = null;
+        try { s.Audio?.StopCapture(); }
+        finally { if (pump != null) await pump.StopAsync().ConfigureAwait(false); }
+    }
+
+    private static async Task StopAsync(Session s, bool drop)
+    {
+        s.Pump?.Block();
         try
         {
             if (s.Mic is { IsMuted: false } && s.Published != null &&
                 s.Room.LocalParticipant?.GetTrackPublication(s.Published.Sid) != null) s.Mic.Mute();
         }
-        finally
-        {
-            try { s.Audio?.StopCapture(); }
-            finally { if (pump != null) await pump.StopAsync().ConfigureAwait(false); }
-        }
+        finally { await StopInputAsync(s).ConfigureAwait(false); }
         if (s.Mic == null && s.Input == null) return;
         if (s.Published != null && s.Room.LocalParticipant is { } local &&
             local.TrackPublications.ContainsKey(s.Published.Sid))

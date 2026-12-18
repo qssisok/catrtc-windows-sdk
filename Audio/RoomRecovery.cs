@@ -41,8 +41,14 @@ public sealed partial class CatRtcEngine
                     try
                     {
                         if (!Current(s)) return;
+                        // A stopped WASAPI endpoint is local, not a mute request. Toggling a
+                        // published track here could deliver its async TrackMuted event after
+                        // capture resumed, revoking the new pump. Keep the SFU publication intact.
                         if (attempt == 0 && s.Pump is { Active: false })
-                            await StopAsync(s, false).ConfigureAwait(false);
+                        {
+                            await StopInputAsync(s).ConfigureAwait(false);
+                            s.Input?.ClearQueue();
+                        }
                         if (!s.Audio.Playing) s.Audio.StartPlayback(_outputId);
                         if (s.Audio.Playing) break;
                     }
@@ -50,9 +56,27 @@ public sealed partial class CatRtcEngine
                     finally { _control.Release(); }
                 }
                 if (!s.Audio.Playing) throw new InvalidOperationException("Playback unavailable.");
-                if (resume && Current(s) && s.Room.IsConnected && Allowed(s.Room.LocalParticipant?.Permissions)
-                    && intent == Interlocked.Read(ref s.Intent) &&
-                    !await SetMutedAsync(s, false, intent).ConfigureAwait(false)) return;
+                await _control.WaitAsync(s.Life.Token).ConfigureAwait(false);
+                try
+                {
+                    if (!Current(s)) return;
+                    bool CanResume() => intent == Interlocked.Read(ref s.Intent) &&
+                        s.Role == CatRole.Broadcaster && s.Room.IsConnected &&
+                        Allowed(s.Room.LocalParticipant?.Permissions) &&
+                        s.Mic is { IsMuted: false } && s.Input != null &&
+                        s.Published is { IsMuted: false } pub &&
+                        ReferenceEquals(s.Room.LocalParticipant?.GetTrackPublication(pub.Sid), pub);
+                    if (resume && s.Pump == null && CanResume())
+                    {
+                        bool started = await StartInputAsync(s, CanResume).ConfigureAwait(false);
+                        if (!started || !CanResume() || !s.Sending)
+                        {
+                            await StopInputAsync(s).ConfigureAwait(false);
+                            if (CanResume()) throw new InvalidOperationException("Capture did not resume.");
+                        }
+                    }
+                }
+                finally { _control.Release(); }
                 Notify(s, () => OnRecoveryStateChanged?.Invoke(CatRecoveryState.DeviceRestored));
             }
             catch (OperationCanceledException) when (s.Life.IsCancellationRequested) { }
