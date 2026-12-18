@@ -31,6 +31,29 @@ jobs:
           name: windows-nuget
           path: artifacts/*.nupkg
           if-no-files-found: error
+  consumer:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Install the public version without credentials and run native checks
+        working-directory: Tests
+        run: |
+          $env:NUGET_PACKAGES = Join-Path $env:RUNNER_TEMP 'catrtc-public-packages'
+          dotnet remove package Keke.CatRTC.Net
+          dotnet new nugetconfig
+          dotnet nuget add source https://qssisok.github.io/CatRTCKit/nuget/index.json --name CatRTC --configfile .\nuget.config
+          dotnet add package Keke.CatRTC.Net --version 1.0.0-alpha.1
+          if ($LASTEXITCODE) { throw "Cannot restore the public SDK" }
+          $file = Join-Path $env:NUGET_PACKAGES 'keke.catrtc.net/1.0.0-alpha.1/keke.catrtc.net.1.0.0-alpha.1.nupkg'
+          if ((Get-FileHash $file).Hash -ne '4064d555f647a973f2b0e371d5eeabbfe05fc47cb61e3352c44a693640b3008b') { throw "Unexpected package" }
+          dotnet run -c Release --no-restore
   publish:
     needs: package
     if: startsWith(github.ref, 'refs/tags/v')

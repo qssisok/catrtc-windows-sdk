@@ -4,9 +4,20 @@
 
 ## 安装
 
-项目使用目标框架 net8.0-windows10.0.20348.0，运行平台为 x64。可通过 [GitHub Packages](https://github.com/qssisok/catrtc-windows-sdk/packages) 安装，也可在 Windows 的 PowerShell 中从 [Release](https://github.com/qssisok/catrtc-windows-sdk/releases/tag/v1.0.0-alpha.1) 下载到本地 NuGet 源。
+项目使用目标框架 net8.0-windows10.0.20348.0，运行平台为 x64。在项目目录的 PowerShell 中执行。使用项目级 NuGet 配置，保留 nuget.org 以还原 NAudio。已配置 CatRTC 源时只需执行最后一行。
 
 ~~~powershell
+if (!(Test-Path .\nuget.config)) { dotnet new nugetconfig }
+dotnet nuget add source https://qssisok.github.io/CatRTCKit/nuget/index.json --name CatRTC --configfile .\nuget.config
+dotnet add package Keke.CatRTC.Net --version 1.0.0-alpha.1
+~~~
+
+### 从发行包安装
+
+如需使用本地源，可改用 [Windows 发行包](https://github.com/qssisok/catrtc-windows-sdk/releases/tag/v1.0.0-alpha.1)。以下命令包括下载和校验。
+
+~~~powershell
+if (!(Test-Path .\nuget.config)) { dotnet new nugetconfig }
 $feed = New-Item -Type Directory -Force .\catrtc-feed
 $base = "https://github.com/qssisok/catrtc-windows-sdk/releases/download/v1.0.0-alpha.1"
 $file = "Keke.CatRTC.Net.1.0.0-alpha.1.nupkg"
@@ -17,7 +28,7 @@ dotnet nuget add source $feed.FullName --name CatRTC-local --configfile .\nuget.
 dotnet add package Keke.CatRTC.Net --version 1.0.0-alpha.1
 ~~~
 
-首次使用本地源时先在项目目录执行 dotnet new nugetconfig。已有 nuget.config 时保留原文件，确保保留 nuget.org 以还原 NAudio。重复安装可跳过已配置的源。
+已配置本地源时可跳过重复添加源的命令。
 
 ## 验证安装
 
@@ -31,4 +42,4 @@ foreach (var input in rtc.EnumerateInputDevices())
 
 设备为空时检查 Windows 麦克风权限和输入设备。输出目录须包含 win-x64 原生库。请勿将会话 Token、密钥或真实设备信息写入公开日志。
 
-[三端接入与版本说明](https://github.com/qssisok/CatRTCKit#readme) · [提交问题](https://github.com/qssisok/catrtc-windows-sdk/issues)
+[三端接入与版本说明](https://qssisok.github.io/CatRTCKit/) · [提交问题](https://github.com/qssisok/catrtc-windows-sdk/issues)
