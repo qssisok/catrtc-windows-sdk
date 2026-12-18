@@ -42,7 +42,7 @@ public sealed record CatRtcConfig(
     string Uid,
     string Token,
     string? WsUrl,
-    string? BackupWsUrl,
+    string? BackupWsUrl = null,
     CatAudioProfile AudioProfile = CatAudioProfile.StudioDirect,
     string? EncryptionKey = null,
     string? EncryptionSalt = null);
