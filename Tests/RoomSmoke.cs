@@ -147,7 +147,8 @@ internal static class RoomSmoke
         private int _level = -1;
         private int _disposed;
         public long Recognized => Interlocked.Read(ref _recognized);
-        public bool Capturing => _send != null;
+        private volatile bool _started;
+        public bool Capturing => _started;
         public bool Playing => _pump is { IsCompleted: false };
         public string? Input => null;
         public string? Route => null;
@@ -156,7 +157,11 @@ internal static class RoomSmoke
 
         public void StartPlayback(string? deviceId = null) => _pump ??= Task.Run(PumpAsync);
         public void StartCapture(Action<short[]> sendFrame, string? deviceId = null) => _send = sendFrame;
-        public void StopCapture() => _send = null;
+        public void StopCapture()
+        {
+            _send = null;
+            _started = false;
+        }
         public void PushRemote(string trackId, ReadOnlySpan<short> samples) => _output.Push(trackId, samples);
         public void RemoveRemote(string trackId) => _output.Remove(trackId);
         public void MuteRemote(bool muted) => _output.Mute(muted);
@@ -183,6 +188,7 @@ internal static class RoomSmoke
             {
                 if (_send is { } push)
                 {
+                    _started = true;
                     push(signal);
                     Interlocked.Exchange(ref _level, level);
                 }

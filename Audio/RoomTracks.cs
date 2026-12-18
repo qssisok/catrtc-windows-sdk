@@ -11,6 +11,8 @@ internal sealed class CapturePump
     private readonly CancellationTokenSource _stop = new();
     private readonly Task _sender;
     private int _active = 1;
+    private readonly TaskCompletionSource<bool> _firstFrame = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public Task<bool> FirstFrame => _firstFrame.Task;
 
     public CapturePump(AudioSource source, Action<Exception> failed)
     {
@@ -38,11 +40,16 @@ internal sealed class CapturePump
     {
         if (Volatile.Read(ref _active) == 0 || data.Length != 480 || !_pool.Reader.TryRead(out var copy)) return;
         data.CopyTo(copy, 0);
-        if (!_ready.Writer.TryWrite(copy)) _pool.Writer.TryWrite(copy);
+        if (_ready.Writer.TryWrite(copy)) _firstFrame.TrySetResult(true);
+        else _pool.Writer.TryWrite(copy);
     }
 
     public bool Active => Volatile.Read(ref _active) != 0;
-    public void Block() => Interlocked.Exchange(ref _active, 0);
+    public void Block()
+    {
+        Interlocked.Exchange(ref _active, 0);
+        _firstFrame.TrySetResult(false);
+    }
 
     public async Task StopAsync()
     {

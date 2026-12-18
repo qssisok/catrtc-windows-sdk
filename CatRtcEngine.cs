@@ -359,7 +359,9 @@ public sealed class CatRtcEngine : ICatRtcEngine
             s.Mic!.Unmute();
             s.Pump = new CapturePump(s.Input!, _ => Fail(s, CatErrorCode.AudioDeviceBusy, "send_failed"));
             s.Audio.StartCapture(s.Pump.Enqueue, _inputId);
-            if (!Valid() || !Allowed(local.Permissions) || !s.Sending)
+            // WASAPI starts asynchronously. Wait for actual PCM, including legitimate digital silence.
+            bool started = await s.Pump.FirstFrame.WaitAsync(TimeSpan.FromSeconds(3), s.Life.Token).ConfigureAwait(false);
+            if (!started || !Valid() || !Allowed(local.Permissions) || !s.Sending)
             {
                 await StopAsync(s, true).ConfigureAwait(false);
                 return false;
