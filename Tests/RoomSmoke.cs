@@ -1,5 +1,7 @@
 using System;
 using System.Diagnostics;
+using System.Linq;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -50,6 +52,32 @@ internal static class RoomSmoke
         await a.TakeSeatAsync(ct);
         await b.TakeSeatAsync(ct);
         await VerifyAsync(a, b, true, true, ct);
+        Check(!a.Engine.SetMuteRemoteAudioStream(a.Uid, true) && !a.Engine.SetRemoteUserVolume(b.Uid, 101),
+            "Own UID or invalid volume");
+        Check(a.Engine.SetRemoteUserVolume(b.Uid, 25) && a.Engine.SetMuteRemoteAudioStream(b.Uid, true),
+            "Mute one tracked user");
+        await UntilAsync(() => a.Last?.RemoteAudio.SingleOrDefault() is
+            { Muted: true, Volume: 25, AudioLevel: > 0, DecodedFrames: > 0, RenderedFrames: 0 }, ct);
+        // Exercise LiveKit's real signal and media reconnection on a loopback SFU.
+        var state = typeof(CatRtcEngine).GetField("_session", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(a.Engine)!;
+        var live = (LiveKit.Rtc.Room)state.GetType().GetField("Room", BindingFlags.Instance |
+            BindingFlags.NonPublic)!.GetValue(state)!;
+        await live.SimulateScenarioAsync(LiveKit.Proto.SimulateScenarioKind.SimulateFullReconnect, ct);
+        await UntilAsync(() => a.Reconnected, ct);
+        await UntilAsync(() => a.Last?.RemoteAudio.SingleOrDefault() is
+            { Muted: true, Volume: 25, AudioLevel: > 0, DecodedFrames: > 0, RenderedFrames: 0 }, ct);
+        Check(a.Engine.SetMuteRemoteAudioStream(b.Uid, false), "Unmute one tracked user");
+        await UntilAsync(() => a.Last?.RemoteAudio.SingleOrDefault() is
+            { Muted: false, Volume: 25, AudioLevel: > 0, RenderedFrames: > 0, RenderedLevel: > 0 } t &&
+            t.AudioLevel - t.RenderedLevel is >= 18 and <= 22, ct);
+        Check(a.Engine.SetRemoteUserVolume(b.Uid, 100), "Restore default volume");
+        await VerifyAsync(a, b, true, true, ct);
+        a.Device.StopCapture();
+        a.DeviceStopped!(new InvalidOperationException("interrupted endpoint"));
+        await UntilAsync(() => a.Restored, ct);
+        await VerifyAsync(a, b, true, true, ct);
+        Console.WriteLine("PASS UID mute, full reconnect, 25% contribution and capture recovery");
         foreach (var (sender, listener) in new[] { (a, b), (b, a) })
         {
             Check(await sender.Engine.SetMicrophoneMutedAsync(true).WaitAsync(ct), "Mute");
@@ -90,6 +118,13 @@ internal static class RoomSmoke
             $"tones={a.Device.Recognized}. {b.Uid} expected {bOn}, got {b.Last}, tones={b.Device.Recognized}");
     }
 
+    private static async Task UntilAsync(Func<bool> ready, CancellationToken ct,
+        [System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
+    {
+        for (int i = 0; i < 100 && !ready(); ++i) await Task.Delay(200, ct);
+        Check(ready(), $"Timed out at line {line}");
+    }
+
     private static void Check(bool ok, string step)
     {
         if (!ok) throw new InvalidOperationException("Room smoke failed: " + step);
@@ -101,13 +136,21 @@ internal static class RoomSmoke
         public readonly CatRtcEngine Engine;
         public readonly TestAudio Device;
         public volatile CatMediaSample? Last;
+        public Action<Exception>? DeviceStopped;
+        public volatile bool Reconnected, Restored;
         private volatile int _fatal;
 
         public Peer(string uid, int hz, int expected)
         {
             Uid = uid;
             Device = new TestAudio(hz, expected);
-            Engine = new CatRtcEngine(null, _ => Device);
+            Engine = new CatRtcEngine(null, handler => { DeviceStopped = handler; return Device; });
+            Engine.OnRecoveryStateChanged += state =>
+            {
+                Console.WriteLine($"{Uid} {state}");
+                if (state == CatRecoveryState.Reconnected) Reconnected = true;
+                if (state == CatRecoveryState.DeviceRestored) Restored = true;
+            };
             Engine.OnMediaSample += sample => Last = sample;
             Engine.OnConnectionFatalError += (code, _) => _fatal = code;
         }
@@ -179,9 +222,7 @@ internal static class RoomSmoke
                 Interlocked.Exchange(ref _level, -1);
             }
         }
-        public void PushRemote(string trackId, ReadOnlySpan<short> samples) => _output.Push(trackId, samples);
-        public void RemoveRemote(string trackId) => _output.Remove(trackId);
-        public void MuteRemote(bool muted) => _output.Mute(muted);
+        public CatRoomAudio.RoomPlayout Output => _output;
         public void CheckPump() { if (_pump?.IsFaulted == true) _pump.GetAwaiter().GetResult(); }
 
         public (int? AudioLevel, int? RenderedLevel, long RenderedFrames) TakeMeters()

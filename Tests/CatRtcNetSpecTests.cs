@@ -25,6 +25,8 @@ public static class CatRtcNetSpecTests
         VerifyVoice80HzHpfAndStudioDirectBypass();
         VerifyAes128GcmFrameCryptorAndSdpRewriter();
         VerifyRoomPlayout();
+        VerifyUserPlayback();
+        VerifyRecoveryRules();
         EchoCancellationTests.Run();
         VerifyRtpCounters();
         await VerifyGatewayAsync().ConfigureAwait(false);
@@ -130,6 +132,75 @@ public static class CatRtcNetSpecTests
         if (audio.TakeMeters().Frames != 0) throw new InvalidOperationException("Stale audio after reset");
     }
 
+    private static void VerifyUserPlayback()
+    {
+        var output = new CatRoomAudio.RoomPlayout();
+        int Mix()
+        {
+            var buffer = new byte[2];
+            output.Read(buffer, 0, buffer.Length);
+            return BitConverter.ToInt16(buffer);
+        }
+
+        if (output.Set("", true) || output.Set("alice", volume: -1) || output.Set("alice", volume: 101))
+            throw new InvalidOperationException("Invalid gain or identity accepted");
+        output.Push("a1", new short[] { 4000, 1234 }, "alice");
+        output.Push("b", new short[] { -500, -501 }, "bob");
+        output.Set("alice", volume: 25);
+        if (Mix() != 500 || output.TakeUser("alice", 2, 77) is not
+            { Muted: false, Volume: 25, RenderedFrames: 1, RenderedLevel: > 0, AudioLevel: 77 })
+            throw new InvalidOperationException("Per-user gain must apply before summing");
+        output.Set("alice", true);
+        output.Set("alice", volume: 50);
+        output.Push("a2", new short[] { 15000 }, "alice");
+        if (Mix() != -501 || output.TakeUser("alice", 1, 80) is not
+            { Muted: true, Volume: 50, RenderedFrames: 0, RenderedLevel: null })
+            throw new InvalidOperationException("Muted track leaked or affected a peer");
+        output.Mute(true);
+        if (!output.TakeUser("bob", 0, null).Muted) throw new InvalidOperationException("Global mute missing");
+        output.Mute(false);
+        output.Remove("a1");
+        output.Reset();
+        output.Push("a3", new short[] { 2000 }, "alice");
+        if (Mix() != 0) throw new InvalidOperationException("Re-subscription lost UID mute");
+        output.Set("alice", false);
+        output.Push("a3", new short[] { 1500, 3000 }, "alice");
+        if (Mix() != 750) throw new InvalidOperationException("Re-subscription lost UID volume");
+        output.Set("alice", volume: 0);
+        output.Set("alice", volume: 5);
+        if (Mix() != 0) throw new InvalidOperationException("Volume zero replayed queued audio");
+        output.Reset(leave: true);
+        output.Push("a4", new short[] { 1000 }, "alice");
+        if (Mix() != 1000) throw new InvalidOperationException("UID settings leaked into a new room");
+    }
+
+    private static void VerifyRecoveryRules()
+    {
+        var before = new CatRtcConfig("catrtc", "room", "alice", "abc", "wss://example.test",
+            EncryptionKey: "key", EncryptionSalt: "salt") { RouteVersion = 12 };
+        if (!CatRtcEngine.Matches(before, before with { RouteVersion = 13 }) ||
+            CatRtcEngine.Matches(before, before with { RouteVersion = 11 }) ||
+            CatRtcEngine.Matches(before, before with { Provider = "agora" }) ||
+            CatRtcEngine.Matches(before, before with { EncryptionKey = null }) ||
+            CatRtcEngine.Matches(before, before with { Uid = "bob" }) ||
+            CatRtcEngine.Matches(before, before with { RoomId = "other" }))
+            throw new InvalidOperationException("Wrong grant accepted on recovery");
+        var change = before with { RouteVersion = 13, Provider = "agora" };
+        if (!CatRtcDualEngineRouter.Accepts(before, change, true) ||
+            !CatRtcDualEngineRouter.Accepts(change, change, true) ||
+            CatRtcDualEngineRouter.Accepts(change, before, true) ||
+            CatRtcDualEngineRouter.Accepts(before, change with { RouteVersion = 12 }, true) ||
+            CatRtcDualEngineRouter.Accepts(before, change with { RoomId = "other" }, true) ||
+            CatRtcDualEngineRouter.Accepts(null, change, true))
+            throw new InvalidOperationException("Stale or unrelated route accepted");
+        if (!CatRtcEngine.MayRejoin(LiveKit.Proto.DisconnectReason.SignalClose) ||
+            CatRtcEngine.MayRejoin(LiveKit.Proto.DisconnectReason.DuplicateIdentity) ||
+            CatRtcEngine.MayRejoin(LiveKit.Proto.DisconnectReason.ParticipantRemoved) ||
+            CatRtcEngine.MayRejoin(LiveKit.Proto.DisconnectReason.ClientInitiated) ||
+            CatRtcEngine.MayRejoin(LiveKit.Proto.DisconnectReason.RoomDeleted))
+            throw new InvalidOperationException("Unsafe recovery policy");
+    }
+
     private static void VerifyRtpCounters()
     {
         var stats = new CatRtpStatistics();
@@ -169,12 +240,17 @@ public static class CatRtcNetSpecTests
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
-            if (request.Method != HttpMethod.Post || request.Headers.GetValues("X-Keke-UID").Single() != "1001")
+            if (request.Headers.GetValues("X-Keke-UID").Single() != "1001")
                 throw new InvalidOperationException("Missing authenticated user context");
             Path = request.RequestUri?.AbsolutePath;
             Auth = request.Headers.Authorization?.ToString();
             Seat = request.Headers.TryGetValues("X-Keke-On-Mic", out var seats) ? seats.Single() : null;
-            Body = await request.Content!.ReadFromJsonAsync<JsonElement>(cancellationToken: ct);
+            if (request.Method == HttpMethod.Get)
+            {
+                if (request.RequestUri?.Query != "?room_id=880192" || Path != "/client/v2/rtc/route")
+                    throw new InvalidOperationException("Invalid route request");
+            }
+            else Body = await request.Content!.ReadFromJsonAsync<JsonElement>(cancellationToken: ct);
             return new HttpResponseMessage { Content = JsonContent.Create(Response) };
         }
     }
@@ -190,7 +266,7 @@ public static class CatRtcNetSpecTests
             .TrimEnd('=').Replace('+', '-').Replace('/', '_') + ".test";
         var room = new
         {
-            provider = "catrtc", uid = claims.sub, room_id = claims.video.room, token,
+            provider = "catrtc", route_version = 8, uid = claims.sub, room_id = claims.video.room, token,
             catrtc_config = new { ws_url = "wss://media.example.test", audio_profile = "music_stereo" },
             encryption = new { enabled = true, mode = "aes-128-gcm", key = "fixture-key", salt = "fixture-salt" }
         };
@@ -212,11 +288,40 @@ public static class CatRtcNetSpecTests
             throw new InvalidOperationException("Gateway did not reject mismatched user or lost seat state");
 
         handler.Response = new { code = 0 };
+        int renewals = 0;
+        using var business = new CatGatewayClient(new Uri("https://gateway.example.test/client"), http)
+        {
+            BusinessTicketProvider = _ => Task.FromResult("business-" + ++renewals)
+        };
+        handler.Response = new { code = 0, data = room };
+        var auth = await business.FetchJoinConfigAsync(room.uid, room.room_id, developmentSeat: true);
+        if (handler.Seat != null || auth.RouteVersion != 8 || handler.Auth != "Bearer business-1")
+            throw new InvalidOperationException("A business request used development controls");
+        var route = await business.FetchRouteAsync(room.uid, room.room_id);
+        if (route.RouteVersion != 8 || handler.Auth != "Bearer business-2")
+            throw new InvalidOperationException("Fresh business ticket required for route");
+        var decision = await business.ReportFallbackAsync(auth, 2002, "timeout");
+        if (decision.Triggered || handler.Body.GetProperty("route_version").GetInt64() != 8 ||
+            handler.Auth != "Bearer business-3")
+            throw new InvalidOperationException("Fallback did not send current route and ticket");
+        handler.Response = new { code = 0 };
         var sample = new CatMediaSample(CatRole.Broadcaster, false, AudioLevel: 0,
             TxKbps: 133.25, RxLossPct: 0, Route: "speaker", SampleRateHz: 48000,
-            DecodedFrames: 48000, RenderedLevel: 42, RenderedFrames: 47040);
-        await gateway.ReportTelemetryAsync(session, "stats", sample);
+            DecodedFrames: 48000, RenderedLevel: 42, RenderedFrames: 47040)
+        {
+            CaptureLevel = 64,
+            RemoteAudio = new[] { new CatRemoteAudioSample("bob", 48000, 42, true, 75, 0, null) }
+        };
+        await business.ReportTelemetryAsync(session, "stats", sample);
         var body = handler.Body;
+        var remote = body.GetProperty("remote_audio")[0];
+        if (renewals != 3 || remote.GetProperty("uid").GetString() != "bob" ||
+            remote.GetProperty("decoded_frames").GetInt32() != 48000 ||
+            remote.GetProperty("audio_level").GetInt32() != 42 ||
+            !remote.GetProperty("muted").GetBoolean() || remote.GetProperty("volume").GetInt32() != 75 ||
+            body.GetProperty("capture_level").GetInt32() != 64 ||
+            remote.TryGetProperty("rendered_frames", out _))
+            throw new InvalidOperationException("Remote audio wire mismatch");
         if (handler.Path != "/client/v2/rtc/telemetry" || handler.Auth != "Bearer " + token ||
             handler.Seat != null || body.GetProperty("event").GetString() != "stats" ||
             body.GetProperty("room_id").GetString() != room.room_id || body.GetProperty("uid").GetString() != room.uid ||

@@ -100,7 +100,7 @@ internal sealed class RoomReceiver : IDisposable
             if (_closed || Publication.IsMuted) return;
             _frames += pcm.Length;
             _level = Math.Max(_level ?? 0, level);
-            _audio.PushRemote(Publication.Sid, pcm);
+            if (_audio.Playing) _audio.Output.Push(Publication.Sid, pcm, Uid);
         }
     }
     public (long Frames, int? Level) Take()
@@ -119,7 +119,7 @@ internal sealed class RoomReceiver : IDisposable
         {
             if (_closed) return;
             _closed = true;
-            _audio.RemoveRemote(Publication.Sid);
+            _audio.Output.Remove(Publication.Sid);
         }
         _stream.Dispose();
     }

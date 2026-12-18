@@ -1,6 +1,6 @@
 // CatGatewayClient.cs
 // Windows C# (.NET 8) 对接 catrtc-gateway 的 token、fallback 和 telemetry 接口、
-// JWT 提前 120s 续期定时器及双引擎 (< 1.5s) 无感热降级路由器。权威规范见 kb/01 与 kb/03。
+// JWT 提前 120s 续期定时器及双引擎房间路由器。权威规范见 kb/01 与 kb/03。
 
 using System;
 using System.Net.Http;
@@ -18,7 +18,12 @@ public sealed record CatFallbackDecision(
     bool Triggered,
     string Provider,
     string Reason,
-    CatRtcConfig? NewSession);
+    CatRtcConfig? NewSession)
+{
+    public long RouteVersion { get; init; }
+}
+
+public sealed record CatRoomRoute(string RoomId, string Provider, long RouteVersion);
 
 public sealed class CatGatewayClient : IDisposable
 {
@@ -45,6 +50,35 @@ public sealed class CatGatewayClient : IDisposable
         };
     }
 
+    /// <summary>Request a fresh business ticket for each token, fallback and route query.
+    /// The room JWT is used exclusively for media and telemetry.</summary>
+    public Func<CancellationToken, Task<string>>? BusinessTicketProvider { get; init; }
+
+    private async Task AuthorizeAsync(HttpRequestMessage req, CancellationToken ct)
+    {
+        if (BusinessTicketProvider == null) return;
+        if (_baseUri.Scheme != "https" && !_baseUri.IsLoopback)
+            throw new InvalidOperationException("Business tickets require an HTTPS endpoint.");
+        string ticket = await BusinessTicketProvider(ct).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(ticket) || ticket.Any(char.IsWhiteSpace))
+            throw new InvalidOperationException("Business ticket unavailable.");
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ticket);
+    }
+
+    public async Task<CatRoomRoute> FetchRouteAsync(string uid, string roomId, CancellationToken ct = default)
+    {
+        using var req = Request($"v2/rtc/route?room_id={Uri.EscapeDataString(roomId)}", uid, roomId);
+        req.Method = HttpMethod.Get;
+        await AuthorizeAsync(req, ct).ConfigureAwait(false);
+        using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        resp.EnsureSuccessStatusCode();
+        var result = await resp.Content.ReadFromJsonAsync<GatewayEnvelope<RouteDto>>(cancellationToken: ct).ConfigureAwait(false);
+        if (result?.Code != 0 || result.Data is not { } route || route.RoomId != roomId ||
+            route.RouteVersion < 0 || route.Provider is not ("catrtc" or "agora"))
+            throw new InvalidOperationException("Invalid room route.");
+        return new CatRoomRoute(roomId, route.Provider, route.RouteVersion);
+    }
+
     private HttpRequestMessage Request(string path, string uid, string roomId)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(uid);
@@ -67,8 +101,9 @@ public sealed class CatGatewayClient : IDisposable
         bool? developmentSeat = null)
     {
         using var req = Request("v2/rtc/token", uid, roomId);
-        if (isHost) req.Headers.Add("X-Keke-Is-Host", "true");
-        if (developmentSeat.HasValue) req.Headers.Add("X-Keke-On-Mic", developmentSeat.Value ? "true" : "false");
+        await AuthorizeAsync(req, ct).ConfigureAwait(false);
+        if (BusinessTicketProvider == null && isHost) req.Headers.Add("X-Keke-Is-Host", "true");
+        if (BusinessTicketProvider == null && developmentSeat.HasValue) req.Headers.Add("X-Keke-On-Mic", developmentSeat.Value ? "true" : "false");
         req.Content = JsonContent.Create(new
         {
             room_id = roomId,
@@ -88,7 +123,11 @@ public sealed class CatGatewayClient : IDisposable
         return env.Data.ToRtcConfig(uid, roomId);
     }
 
-    public async Task<CatFallbackDecision> ReportFallbackAsync(
+    public Task<CatFallbackDecision> ReportFallbackAsync(CatRtcConfig config, int errorCode, string detail,
+        int rttMs = -1, CancellationToken ct = default)
+        => ReportFallbackCoreAsync(config.Uid, config.RoomId, config.RouteVersion, errorCode, detail, rttMs, false, ct);
+
+    public Task<CatFallbackDecision> ReportFallbackAsync(
         string uid,
         string roomId,
         int errorCode,
@@ -96,12 +135,19 @@ public sealed class CatGatewayClient : IDisposable
         int rttMs = -1,
         bool isHost = false,
         CancellationToken ct = default)
+        => ReportFallbackCoreAsync(uid, roomId, null, errorCode, detail, rttMs, isHost, ct);
+
+    private async Task<CatFallbackDecision> ReportFallbackCoreAsync(string uid, string roomId, long? version,
+        int errorCode, string detail, int rttMs, bool isHost, CancellationToken ct)
     {
+        version ??= (await FetchRouteAsync(uid, roomId, ct).ConfigureAwait(false)).RouteVersion;
         using var req = Request("v2/rtc/fallback", uid, roomId);
-        if (isHost) req.Headers.Add("X-Keke-Is-Host", "true");
+        await AuthorizeAsync(req, ct).ConfigureAwait(false);
+        if (BusinessTicketProvider == null && isHost) req.Headers.Add("X-Keke-Is-Host", "true");
         req.Content = JsonContent.Create(new
         {
             room_id = roomId,
+            route_version = version,
             error_code = errorCode,
             detail,
             rtt_ms = rttMs
@@ -110,15 +156,14 @@ public sealed class CatGatewayClient : IDisposable
         using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
         var env = await resp.Content.ReadFromJsonAsync<GatewayEnvelope<FallbackDataDto>>(cancellationToken: ct).ConfigureAwait(false);
-        if (env?.Code != 0 || env.Data is null)
-        {
-            return new CatFallbackDecision(false, "catrtc", "empty_response", null);
-        }
-        return new CatFallbackDecision(
-            env.Data.FallbackTriggered,
-            env.Data.Provider,
-            env.Data.Reason,
-            env.Data.Session?.ToRtcConfig(uid, roomId));
+        if (env?.Code != 0 || env.Data is not { } data || data.Provider is not ("catrtc" or "agora") ||
+            data.RouteVersion < version.Value)
+            throw new InvalidOperationException("Missing or stale fallback decision.");
+        var next = data.Session?.ToRtcConfig(uid, roomId);
+        if (next != null && next.Provider != data.Provider)
+            throw new InvalidOperationException("Inconsistent fallback session.");
+        return new CatFallbackDecision(data.FallbackTriggered, data.Provider, data.Reason,
+            next == null ? null : next with { RouteVersion = data.RouteVersion }) { RouteVersion = data.RouteVersion };
     }
 
     /// <summary>
@@ -151,6 +196,16 @@ public sealed class CatGatewayClient : IDisposable
             },
             muted = sample?.Muted,
             audio_level = sample?.AudioLevel,
+            capture_level = sample?.CaptureLevel,
+            remote_audio = sample == null || evt != "stats" ? null :
+                sample.RemoteAudio.Take(64).Select(track => new
+                {
+                    uid = track.Uid,
+                    decoded_frames = track.DecodedFrames,
+                    audio_level = track.AudioLevel,
+                    muted = track.Muted,
+                    volume = track.Volume
+                }),
             bgm_playing = sample?.BgmPlaying,
             rtt_ms = sample?.RttMs,
             jitter_ms = sample?.JitterMs,
@@ -191,10 +246,15 @@ public sealed class CatGatewayClient : IDisposable
         [JsonPropertyName("data")] public T? Data { get; set; }
     }
 
-    private sealed class TokenDataDto
+    private class RouteDto
     {
+        [JsonPropertyName("route_version")] public long RouteVersion { get; set; }
         [JsonPropertyName("provider")] public string Provider { get; set; } = "";
         [JsonPropertyName("room_id")] public string RoomId { get; set; } = "";
+    }
+
+    private sealed class TokenDataDto : RouteDto
+    {
         [JsonPropertyName("uid")] public string Uid { get; set; } = "";
         [JsonPropertyName("token")] public string Token { get; set; } = "";
         [JsonPropertyName("catrtc_config")] public CatCfgDto? CatConfig { get; set; }
@@ -206,7 +266,7 @@ public sealed class CatGatewayClient : IDisposable
 
         public CatRtcConfig ToRtcConfig(string uid, string roomId)
         {
-            if (Uid != uid || RoomId != roomId || Provider is not ("catrtc" or "agora") ||
+            if (Uid != uid || RoomId != roomId || RouteVersion < 0 || Provider is not ("catrtc" or "agora") ||
                 string.IsNullOrWhiteSpace(Token))
                 throw new InvalidOperationException("Invalid session or mismatched room identity.");
             if (Provider == "catrtc")
@@ -238,7 +298,7 @@ public sealed class CatGatewayClient : IDisposable
                 BackupWsUrl: CatConfig?.BackupWsUrl,
                 AudioProfile: prof,
                 EncryptionKey: encOn ? Encryption?.Key : null,
-                EncryptionSalt: encOn ? Encryption?.Salt : null);
+                EncryptionSalt: encOn ? Encryption?.Salt : null) { RouteVersion = RouteVersion };
         }
     }
 
@@ -259,6 +319,7 @@ public sealed class CatGatewayClient : IDisposable
 
     private sealed class FallbackDataDto
     {
+        [JsonPropertyName("route_version")] public long RouteVersion { get; set; }
         [JsonPropertyName("fallback_triggered")] public bool FallbackTriggered { get; set; }
         [JsonPropertyName("provider")] public string Provider { get; set; } = "catrtc";
         [JsonPropertyName("reason")] public string Reason { get; set; } = "";
@@ -354,15 +415,19 @@ public sealed class CatTokenExpiryMonitor : IDisposable
 }
 
 /// <summary>
-/// Windows 双引擎透明路由器：支持根据房间 provider 自动选择 CatRTC 或声网引擎，并在收到 IM CMD_RTC_SWITCH_PROVIDER 时 &lt;1.5s 无感热切。
+/// Serializes engine transitions using a server-issued session and its room route version.
+/// A push notification tells the host to refresh the route. No timeout chooses a provider.
 /// </summary>
 public sealed class CatRtcDualEngineRouter : IAsyncDisposable
 {
-    private readonly ICatRtcEngine _catEngine;
-    private readonly ICatRtcEngine _agoraEngine;
+    private readonly ICatRtcEngine _catEngine, _agoraEngine;
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private CatRtcConfig? _current;
+    private bool _joined, _disposed;
+    private volatile string _active = "catrtc";
 
-    public string ActiveProvider { get; private set; } = "catrtc";
-    public ICatRtcEngine CurrentEngine => ActiveProvider == "catrtc" ? _catEngine : _agoraEngine;
+    public string ActiveProvider => _active;
+    public ICatRtcEngine CurrentEngine => _active == "catrtc" ? _catEngine : _agoraEngine;
 
     public CatRtcDualEngineRouter(ICatRtcEngine catEngine, ICatRtcEngine agoraEngine)
     {
@@ -370,37 +435,81 @@ public sealed class CatRtcDualEngineRouter : IAsyncDisposable
         _agoraEngine = agoraEngine;
     }
 
-    public async Task<int> JoinRoomAsync(CatRtcConfig config)
+    internal static bool Accepts(CatRtcConfig? current, CatRtcConfig next, bool hotSwitch)
     {
-        if (!string.Equals(ActiveProvider, config.Provider, StringComparison.OrdinalIgnoreCase))
-        {
-            ICatRtcEngine prev = CurrentEngine;
-            ActiveProvider = config.Provider.ToLowerInvariant();
-            await prev.LeaveChannelAsync().ConfigureAwait(false);
-        }
-        return await CurrentEngine.JoinRoomAudioAsync(config).ConfigureAwait(false);
+        if (next.Provider is not ("catrtc" or "agora") || next.RouteVersion < 0 ||
+            string.IsNullOrWhiteSpace(next.Uid) || string.IsNullOrWhiteSpace(next.RoomId) ||
+            string.IsNullOrWhiteSpace(next.Token)) return false;
+        if (current == null || current.RoomId != next.RoomId || current.Uid != next.Uid) return !hotSwitch;
+        return next.RouteVersion > current.RouteVersion ||
+            next.RouteVersion == current.RouteVersion && next.Provider == current.Provider;
     }
 
-    public async Task<int> HotSwitchProviderAsync(CatRtcConfig newSession, CatRole role, bool isMicMuted)
-    {
-        ICatRtcEngine oldEngine = CurrentEngine;
-        ActiveProvider = newSession.Provider.ToLowerInvariant();
-        await oldEngine.LeaveChannelAsync().ConfigureAwait(false);
+    public Task<int> JoinRoomAsync(CatRtcConfig config) =>
+        ApplyAsync(config, false, CatRole.Audience, true);
 
-        int code = await CurrentEngine.JoinRoomAudioAsync(newSession).ConfigureAwait(false);
-        if (code == CatErrorCode.Ok && role == CatRole.Broadcaster)
+    public Task<int> HotSwitchProviderAsync(CatRtcConfig newSession, CatRole role, bool isMicMuted) =>
+        ApplyAsync(newSession, true, role, isMicMuted);
+
+    private async Task<int> ApplyAsync(CatRtcConfig next, bool hotSwitch, CatRole role, bool muted)
+    {
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try
         {
-            if (await CurrentEngine.SetRoleTypeAsync(CatRole.Broadcaster).ConfigureAwait(false))
+            if (_disposed || !Accepts(_current, next, hotSwitch)) return CatErrorCode.EngineUninitialized;
+            if (_joined && _current is { } previous && previous.Provider == next.Provider &&
+                previous.Uid == next.Uid && previous.RoomId == next.RoomId && hotSwitch)
             {
-                CurrentEngine.SetMuteLocalAudioStream(isMicMuted);
+                if (next.RouteVersion > previous.RouteVersion)
+                {
+                    CurrentEngine.RefreshAuthInfo(next.Token);
+                    _current = next;
+                }
+                return CatErrorCode.Ok;
             }
+            if (_joined) await CurrentEngine.LeaveChannelAsync().ConfigureAwait(false);
+            _joined = false;
+            _active = next.Provider;
+            _current = next; // Keep the route even when joining fails. Never revive an older binding.
+            var engine = CurrentEngine;
+            int code = await engine.JoinRoomAudioAsync(next).ConfigureAwait(false);
+            if (code != CatErrorCode.Ok) return code;
+            _joined = true;
+            if (role != CatRole.Broadcaster) return code;
+            if (!await engine.SetRoleTypeAsync(role).ConfigureAwait(false)) return CatErrorCode.PublishUnauthorized;
+            if (engine is CatRtcEngine cat)
+                return await cat.SetMicrophoneMutedAsync(muted).ConfigureAwait(false)
+                    ? CatErrorCode.Ok : CatErrorCode.PublishUnauthorized;
+            engine.SetMuteLocalAudioStream(muted);
+            return code;
         }
-        return code;
+        finally { _gate.Release(); }
+    }
+
+    public async Task LeaveRoomAsync()
+    {
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (_joined) await CurrentEngine.LeaveChannelAsync().ConfigureAwait(false);
+            _joined = false;
+            _current = null;
+        }
+        finally { _gate.Release(); }
     }
 
     public async ValueTask DisposeAsync()
     {
-        await _catEngine.DisposeAsync().ConfigureAwait(false);
-        await _agoraEngine.DisposeAsync().ConfigureAwait(false);
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _joined = false;
+            _current = null;
+            try { await _catEngine.DisposeAsync().ConfigureAwait(false); }
+            finally { await _agoraEngine.DisposeAsync().ConfigureAwait(false); }
+        }
+        finally { _gate.Release(); }
     }
 }

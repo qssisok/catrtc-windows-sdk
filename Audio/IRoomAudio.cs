@@ -13,8 +13,7 @@ internal interface IRoomAudio : IDisposable
     void StartPlayback(string? deviceId = null);
     void StartCapture(Action<short[]> sendFrame, CatAudioProfile profile, string? deviceId = null);
     void StopCapture();
-    void PushRemote(string trackId, ReadOnlySpan<short> samples);
-    void RemoveRemote(string trackId);
-    void MuteRemote(bool muted);
+    CatRoomAudio.RoomPlayout Output { get; }
+    int? TakeCaptureLevel() => null;
     (int? AudioLevel, int? RenderedLevel, long RenderedFrames) TakeMeters();
 }

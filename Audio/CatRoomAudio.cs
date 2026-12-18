@@ -15,7 +15,7 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
     private bool _disposed;
     private string? _input, _route;
     private int? _inputRate, _outputRate;
-    private int _micLevel = -1;
+    private int _micLevel = -1, _rawLevel = -1;
 
     public bool Capturing => _capture?.CaptureState == CaptureState.Capturing;
     public bool AecEnabled => Capturing && Playing && _playout.Echo is { Active: true };
@@ -129,11 +129,9 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
                         filled += n;
                         if (filled != FrameLength) continue;
                         filled = 0;
+                        Peak(ref _rawLevel, Level(frame));
                         echo?.ProcessCapture(frame);
-                        int level = Level(frame);
-                        int old = Volatile.Read(ref _micLevel);
-                        while (level > old && Interlocked.CompareExchange(ref _micLevel, level, old) != old)
-                            old = Volatile.Read(ref _micLevel);
+                        Peak(ref _micLevel, Level(frame));
                         if (ReferenceEquals(capture, _capture)) sendFrame(frame);
                     }
                 };
@@ -178,6 +176,7 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
             {
                 echo?.Dispose();
                 Interlocked.Exchange(ref _micLevel, -1);
+                Interlocked.Exchange(ref _rawLevel, -1);
             }
         }
     }
@@ -195,13 +194,20 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
         }
     }
 
-    public void PushRemote(string trackId, ReadOnlySpan<short> samples)
+    public RoomPlayout Output => _playout;
+
+    private static void Peak(ref int value, int current)
     {
-        if (Playing) _playout.Push(trackId, samples);
+        int old = Volatile.Read(ref value);
+        while (current > old && Interlocked.CompareExchange(ref value, current, old) != old)
+            old = Volatile.Read(ref value);
     }
 
-    public void RemoveRemote(string trackId) => _playout.Remove(trackId);
-    public void MuteRemote(bool muted) => _playout.Mute(muted);
+    public int? TakeCaptureLevel()
+    {
+        int level = Interlocked.Exchange(ref _rawLevel, -1);
+        return level < 0 ? null : level;
+    }
 
     /// <summary>True if WASAPI requested output in the last completed TakeMeters interval.</summary>
     public bool HadRenderCallback { get; private set; }
@@ -238,24 +244,82 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
     internal sealed class RoomPlayout : IWaveProvider
     {
         private readonly Dictionary<string, TrackQueue> _tracks = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, Listener> _users = new(StringComparer.Ordinal);
+
+        private sealed class Listener
+        {
+            internal bool Muted;
+            internal int Volume = 100;
+            internal int? Level;
+            internal long Frames;
+        }
+
+        private Listener For(string uid)
+        {
+            if (!_users.TryGetValue(uid, out var user)) _users.Add(uid, user = new());
+            return user;
+        }
+
+        // Keep controls tied to a room identity, never an ephemeral publication SID.
+        internal bool Set(string uid, bool? mute = null, int? volume = null)
+        {
+            if (string.IsNullOrWhiteSpace(uid) || volume is < 0 or > 100) return false;
+            lock (_tracks)
+            {
+                var user = For(uid);
+                user.Muted = mute ?? user.Muted;
+                user.Volume = volume ?? user.Volume;
+                if (user.Muted || user.Volume == 0)
+                    foreach (var queue in _tracks.Values)
+                        if (queue.User == user) queue.Flush();
+                return true;
+            }
+        }
+
+        internal CatRemoteAudioSample TakeUser(string uid, long frames, int? level)
+        {
+            lock (_tracks)
+            {
+                var user = For(uid);
+                var sample = new CatRemoteAudioSample(uid, frames, level,
+                    _muted || user.Muted, user.Volume, user.Frames, user.Level);
+                user.Frames = 0;
+                user.Level = null;
+                return sample;
+            }
+        }
         internal volatile RoomEchoCanceller? Echo;
         private bool _muted, _callback;
         private int? _peak;
         private long _frames;
         public WaveFormat WaveFormat { get; } = new(48000, 16, 1);
 
-        public void Push(string id, ReadOnlySpan<short> samples)
+        public void Push(string id, ReadOnlySpan<short> samples, string? uid = null)
         {
             if (samples.IsEmpty) return;
             lock (_tracks)
             {
                 if (_muted) return;
-                if (!_tracks.TryGetValue(id, out var queue)) _tracks.Add(id, queue = new TrackQueue());
+                var user = For(uid ?? id);
+                if (user.Muted || user.Volume == 0) return;
+                if (!_tracks.TryGetValue(id, out var queue) || queue.User != user)
+                    _tracks[id] = queue = new TrackQueue(user, uid ?? id);
                 queue.Push(samples);
             }
         }
 
-        public void Remove(string id) { lock (_tracks) _tracks.Remove(id); }
+        public void Remove(string id)
+        {
+            lock (_tracks)
+            {
+                if (!_tracks.Remove(id, out var removed)) return;
+                var user = removed.User;
+                if (_tracks.Values.Any(q => q.User == user)) return;
+                user.Frames = 0;
+                user.Level = null;
+                if (!user.Muted && user.Volume == 100) _users.Remove(removed.Uid);
+            }
+        }
 
         public void Mute(bool muted)
         {
@@ -266,11 +330,21 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
             }
         }
 
-        public void Reset()
+        public void Reset(bool leave = false)
         {
             lock (_tracks)
             {
                 _tracks.Clear();
+                if (leave)
+                {
+                    _users.Clear();
+                    _muted = false;
+                }
+                foreach (var user in _users.Values)
+                {
+                    user.Frames = 0;
+                    user.Level = null;
+                }
                 TakeMeters();
             }
         }
@@ -318,8 +392,11 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
         }
 
         // Each SFU subscription has its own latency bound. Drop oldest audio on overflow.
-        private sealed class TrackQueue
+        private sealed class TrackQueue(Listener user, string uid)
         {
+            internal readonly Listener User = user;
+            internal readonly string Uid = uid;
+            internal void Flush() => _size = 0;
             private readonly short[] _ring = new short[12 * FrameLength];
             private int _head, _size;
 
@@ -338,12 +415,17 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
             public int AddTo(Span<int> mixed)
             {
                 int n = Math.Min(_size, mixed.Length);
+                if (n == 0) return 0;
+                Span<short> part = stackalloc short[n];
                 for (int i = 0; i < n; ++i)
                 {
-                    mixed[i] += _ring[_head];
+                    part[i] = (short)(_ring[_head] * User.Volume / 100);
+                    mixed[i] += part[i];
                     if (++_head == _ring.Length) _head = 0;
                 }
                 _size -= n;
+                User.Frames += n;
+                User.Level = Math.Max(User.Level ?? 0, Level(part));
                 return n;
             }
         }

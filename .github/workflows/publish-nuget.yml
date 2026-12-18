@@ -1,14 +1,14 @@
 name: Windows SDK
 on:
   push:
-    branches: [main]
+    branches: [main, 'test/windows-*']
     tags: ['v*']
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   package:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/test/windows-')
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -31,7 +31,7 @@ jobs:
           if ((Get-FileHash $package).Hash -ne (Get-FileHash $installed).Hash) { throw "Unexpected package" }
           Get-FileHash $package | Format-List
           dotnet build Tests/SelfChecks.csproj -c Release --no-restore
-      - name: Test two encrypted audio tracks, playback, seat and mute on Windows x64
+      - name: Test Windows x64 encrypted audio, per-user volume, reconnect, capture recovery and seats
         run: |
           $zip = Join-Path $env:RUNNER_TEMP 'server.zip'
           $dir = Join-Path $env:RUNNER_TEMP 'test-sfu'
@@ -77,5 +77,5 @@ jobs:
           pkg="Keke.CatRTC.Net.${GITHUB_REF_NAME#v}.nupkg"
           test -s "$pkg"
           sha256sum "$pkg" | tee SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" "$pkg" SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag --title "CatRTC Windows $GITHUB_REF_NAME" --notes "Windows x64, .NET 8. WASAPI shared media, encrypted voice rooms, seat and mute controls, per-track statistics. WebRTC speaker echo cancellation with acoustic simulation and double-talk checks. Tests used injected PCM. See README for integration and hardware checks. Tested artifact from https://github.com/$GITHUB_REPOSITORY/actions/runs/$run_id"
+          gh release create "$GITHUB_REF_NAME" "$pkg" SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag --title "CatRTC Windows $GITHUB_REF_NAME" --notes "Windows x64, .NET 8. WASAPI shared media, encrypted voice rooms, seat controls, per-user volume, mute, route versions and remote telemetry. WebRTC speaker echo cancellation with acoustic simulation and double-talk checks. Tests used injected PCM. See README for integration and hardware checks. Tested artifact from https://github.com/$GITHUB_REPOSITORY/actions/runs/$run_id"
           dotnet nuget push "$pkg" --api-key "$GH_TOKEN" --source "https://nuget.pkg.github.com/$GITHUB_REPOSITORY_OWNER/index.json" --skip-duplicate

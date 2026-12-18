@@ -24,4 +24,12 @@ public sealed record CatMediaSample(
     bool? AecEnabled = null,
     bool BgmPlaying = false,
     int? RenderedLevel = null,
-    long RenderedFrames = 0);
+    long RenderedFrames = 0)
+{
+    public int? CaptureLevel { get; init; }
+    public IReadOnlyList<CatRemoteAudioSample> RemoteAudio { get; init; } = Array.Empty<CatRemoteAudioSample>();
+}
+
+/// <summary>Decoded PCM per UID plus its local render contribution after gain, before final mix saturation.</summary>
+public sealed record CatRemoteAudioSample(string Uid, long DecodedFrames, int? AudioLevel, bool Muted,
+    int Volume, long RenderedFrames, int? RenderedLevel);

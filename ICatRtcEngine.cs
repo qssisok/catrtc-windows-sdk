@@ -44,7 +44,10 @@ public sealed record CatRtcConfig(
     string? BackupWsUrl = null,
     CatAudioProfile AudioProfile = CatAudioProfile.MusicStereo,
     string? EncryptionKey = null,
-    string? EncryptionSalt = null);
+    string? EncryptionSalt = null)
+{
+    public long RouteVersion { get; init; }
+}
 
 public interface ICatRtcEngine : IAsyncDisposable
 {
@@ -67,6 +70,10 @@ public interface ICatRtcEngine : IAsyncDisposable
     void SetMuteLocalAudioStream(bool mute);
     int SetMuteLocalMicIgnoreMusic(bool mute);
     void SetMuteAllRemoteAudioStreams(bool mute);
+    /// <summary>Locally silence one remote identity. Decoding and metering continue.</summary>
+    bool SetMuteRemoteAudioStream(string uid, bool mute) => false;
+    /// <summary>Linear gain 0..100. Retained across subscription changes until leaving.</summary>
+    bool SetRemoteUserVolume(string uid, int volume) => false;
 
     // Windows 专属声卡与单进程无回声伴奏内录能力
     IReadOnlyList<CatAudioDeviceInfo> EnumerateInputDevices();
