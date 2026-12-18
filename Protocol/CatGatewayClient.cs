@@ -74,7 +74,7 @@ public sealed class CatGatewayClient : IDisposable
             room_id = roomId,
             scene,
             platform = "windows",
-            sdk_version = "1.0.0",
+            sdk_version = typeof(CatGatewayClient).Assembly.GetName().Version!.ToString(3),
             device_model = deviceModel,
             os_version = osVersion ?? RuntimeInformation.OSDescription,
             prefer_sound_card = preferSoundCard
