@@ -3,9 +3,9 @@
     <TargetFramework>net8.0-windows10.0.20348.0</TargetFramework>
     <OutputType>Exe</OutputType>
     <Nullable>enable</Nullable>
-    <PlatformTarget>x64</PlatformTarget>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Keke.CatRTC.Net" Version="[1.0.0-alpha.1]" />
+    <PackageReference Include="Keke.CatRTC.Net" Version="[1.0.0]" />
   </ItemGroup>
 </Project>

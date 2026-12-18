@@ -1,11 +1,9 @@
-using System;
-using System.Runtime.InteropServices;
 using Keke.CatRTC.Net.Tests;
+using LiveKit.Rtc;
 
-var native = NativeLibrary.Load("catrtc_ffi", typeof(Program).Assembly, null);
-try {
-    NativeLibrary.GetExport(native, "catrtc_engine_create");
-    await CatRtcNetSpecTests.RunAllSelfChecksAsync();
-} finally {
-    NativeLibrary.Free(native);
-}
+using var source = new AudioSource(48000, 1, 60);
+using var track = source.CreateTrack("self-check");
+await CatRtcNetSpecTests.RunAllSelfChecksAsync();
+System.Console.WriteLine("CatRTC Windows self-checks passed");
+if (System.Array.IndexOf(args, "--room-smoke") >= 0)
+    await RoomSmoke.RunAsync();

@@ -1,6 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <TargetFramework>net8.0-windows10.0.20348.0</TargetFramework>
     <RootNamespace>Keke.CatRTC.Net</RootNamespace>
     <AssemblyName>CatRTC.Net</AssemblyName>
@@ -12,11 +13,11 @@
 
     <!-- NuGet Package Publishing Metadata -->
     <PackageId>Keke.CatRTC.Net</PackageId>
-    <Version>1.0.0-alpha.1</Version>
+    <Version>1.0.0</Version>
     <Authors>Keke Audio Team</Authors>
     <Company>Shanghai Bilby Network Technology Co., Ltd.</Company>
     <Product>CatRTC Windows SDK</Product>
-    <Description>CatRTC Windows preview. Audio device, mixing and session APIs with an x64 native buffer. Remote media transport is not available in this preview.</Description>
+    <Description>CatRTC Windows voice rooms with WASAPI shared media audio, encrypted LiveKit tracks, seat controls and WebRTC statistics.</Description>
     <PackageTags>rtc;webrtc;audio;opus;asio;wasapi;livekit;catrtc</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
@@ -26,17 +27,12 @@
     <NoWarn>$(NoWarn);1591</NoWarn>
   </PropertyGroup>
 
-  <Target Name="RequireNativeRuntime" BeforeTargets="Pack">
-    <Error Condition="!Exists('runtimes/win-x64/native/catrtc_ffi.dll')" Text="Build the x64 native runtime before packing CatRTC." />
-  </Target>
-
   <ItemGroup>
     <Compile Remove="Tests/**/*.cs" />
     <None Include="README.md" Pack="true" PackagePath="\" />
-    <None Include="runtimes/win-x64/native/catrtc_ffi.dll" Condition="Exists('runtimes/win-x64/native/catrtc_ffi.dll')" Pack="true" PackagePath="runtimes/win-x64/native/catrtc_ffi.dll" />
-  </ItemGroup>
-
-  <ItemGroup>
+    <InternalsVisibleTo Include="SelfChecks" />
+    <InternalsVisibleTo Include="CatRtcVoiceCheck" />
+    <PackageReference Include="Livekit.Rtc.Dotnet" Version="0.1.8" />
     <PackageReference Include="NAudio" Version="2.2.1" />
     <PackageReference Include="NAudio.Asio" Version="2.2.1" />
     <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />

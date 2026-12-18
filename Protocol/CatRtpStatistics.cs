@@ -1,0 +1,138 @@
+using System.Diagnostics;
+using LiveKit.Rtc;
+using RtcStats = LiveKit.Proto.RtcStats;
+
+namespace Keke.CatRTC.Net.Protocol;
+
+/// <summary>Owned by one connected room and sampled serially from its reporting loop.</summary>
+internal sealed class CatRtpStatistics
+{
+    private readonly record struct StreamKey(string TrackSid, string Id, uint Ssrc);
+    private readonly record struct Counter(
+        long SampledAt, long? RtcTimestamp, ulong? Bytes, ulong? Received, long? Lost);
+
+    private sealed class Window
+    {
+        private Dictionary<StreamKey, Counter> _previous = new();
+
+        public (double? Kbps, double? LossPct) Update(Dictionary<StreamKey, Counter> current)
+        {
+            double? kbps = null;
+            double received = 0, lost = 0;
+            foreach (var (key, now) in current)
+            {
+                if (!_previous.TryGetValue(key, out var old)) continue;
+                if (now.RtcTimestamp <= old.RtcTimestamp) continue;
+                var seconds = Stopwatch.GetElapsedTime(old.SampledAt, now.SampledAt).TotalSeconds;
+                if (seconds is <= 0 or >= 5) continue;
+                if (now.Bytes is ulong bytes && old.Bytes is ulong prevBytes && bytes >= prevBytes)
+                    kbps = (kbps ?? 0) + (bytes - prevBytes) * 0.008 / seconds;
+                if (now.Received is ulong packets && old.Received is ulong prevPackets &&
+                    now.Lost is long missing && old.Lost is long prevLost &&
+                    packets >= prevPackets && prevLost >= 0 && missing >= prevLost)
+                {
+                    received += packets - prevPackets;
+                    lost += missing - prevLost;
+                }
+            }
+            // Subscriptions, mutes and republished SSRCs start a new interval.
+            _previous = current;
+            return (kbps, received + lost > 0 ? lost * 100 / (received + lost) : null);
+        }
+    }
+
+    private readonly Window _tx = new(), _rx = new();
+    internal readonly record struct Report(string Sid, bool Sending, long SampledAt, IReadOnlyList<RtcStats> Stats);
+
+    private static async Task<Report> ReadAsync(Track track, bool sending, CancellationToken token)
+    {
+        try
+        {
+            var stats = await track.GetStatsAsync(token).ConfigureAwait(false);
+            // Compare counters over the elapsed monotonic time between the two reads.
+            return new Report(track.Sid, sending, Stopwatch.GetTimestamp(), stats);
+        }
+        catch (Exception e) when (e is OperationCanceledException or TimeoutException or InvalidOperationException)
+        {
+            // A disposed or late track must not suppress the other participants' samples.
+            return new Report(track.Sid, sending, 0, Array.Empty<RtcStats>());
+        }
+    }
+
+    public async Task<CatMediaSample> SampleAsync(CatMediaSample baseline, LocalAudioTrack? published,
+        RemoteAudioTrack[] subscribed, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(700);
+        var requests = new List<Task<Report>>(subscribed.Length + 1);
+        if (!baseline.Muted && published is { IsMuted: false })
+            requests.Add(ReadAsync(published, true, timeout.Token));
+        // The caller filters subscriptions using publication.IsMuted, which is updated on remote events.
+        foreach (var track in subscribed)
+            requests.Add(ReadAsync(track, false, timeout.Token));
+        var reports = await Task.WhenAll(requests).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        return Measure(baseline, reports);
+    }
+
+    private static int? MaxMs(int? previous, double seconds) =>
+        seconds is >= 0 and < 3600
+            ? Math.Max(previous ?? 0, (int)Math.Round(seconds * 1000, MidpointRounding.AwayFromZero))
+            : previous;
+
+    internal CatMediaSample Measure(CatMediaSample baseline, IEnumerable<Report> reports)
+    {
+        var tx = new Dictionary<StreamKey, Counter>();
+        var rx = new Dictionary<StreamKey, Counter>();
+        int? iceRtt = null, feedbackRtt = null, jitter = null, feedbackJitter = null;
+        double? txLoss = null;
+
+        foreach (var report in reports)
+        {
+            var selected = report.Stats.Select(s => s.Transport?.Transport_?.SelectedCandidatePairId)
+                .Where(id => !string.IsNullOrEmpty(id)).ToHashSet();
+            foreach (var s in report.Stats)
+            {
+                if (s.CandidatePair is { Rtc: { } rtc, CandidatePair_: { HasCurrentRoundTripTime: true } pair }
+                    && selected.Contains(rtc.Id))
+                    iceRtt = MaxMs(iceRtt, pair.CurrentRoundTripTime);
+
+                if (report.Sending)
+                {
+                    if (s.OutboundRtp is { Rtc: { } local, Stream: { Kind: "audio", HasSsrc: true } up,
+                            Sent: { HasBytesSent: true } sent })
+                        tx[new StreamKey(report.Sid, local.Id, up.Ssrc)] = new Counter(report.SampledAt,
+                            local.HasTimestamp ? local.Timestamp : null, sent.BytesSent, null, null);
+
+                    if (s.RemoteInboundRtp is not { Stream.Kind: "audio" } feedback) continue;
+                    if (feedback.Received is { HasJitter: true } remote)
+                        feedbackJitter = MaxMs(feedbackJitter, remote.Jitter);
+                    if (feedback.RemoteInbound is not { } rtcp) continue;
+                    if (rtcp.HasRoundTripTime) feedbackRtt = MaxMs(feedbackRtt, rtcp.RoundTripTime);
+                    if (rtcp.HasFractionLost && rtcp.FractionLost is >= 0 and <= 1)
+                        txLoss = Math.Max(txLoss ?? 0, rtcp.FractionLost * 100);
+                }
+                else if (s.InboundRtp is { Rtc: { } inbound, Stream: { Kind: "audio", HasSsrc: true } down } data)
+                {
+                    var recv = data.Received;
+                    if (recv?.HasJitter == true) jitter = MaxMs(jitter, recv.Jitter);
+                    rx[new StreamKey(report.Sid, inbound.Id, down.Ssrc)] = new Counter(report.SampledAt,
+                        inbound.HasTimestamp ? inbound.Timestamp : null,
+                        data.Inbound?.HasBytesReceived == true ? data.Inbound.BytesReceived : null,
+                        recv?.HasPacketsReceived == true ? recv.PacketsReceived : null,
+                        recv?.HasPacketsLost == true ? recv.PacketsLost : null);
+                }
+            }
+        }
+
+        var upload = _tx.Update(tx);
+        var download = _rx.Update(rx);
+        return baseline with
+        {
+            TxKbps = upload.Kbps, RxKbps = download.Kbps,
+            TxLossPct = txLoss, RxLossPct = download.LossPct,
+            RttMs = iceRtt ?? feedbackRtt, JitterMs = jitter ?? feedbackJitter
+        };
+    }
+}

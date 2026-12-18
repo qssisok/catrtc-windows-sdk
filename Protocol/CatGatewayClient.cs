@@ -1,11 +1,12 @@
 // CatGatewayClient.cs
-// Windows C# (.NET 8) 对接 catrtc-gateway HTTP 契约 (POST /v2/rtc/token & POST /v2/rtc/fallback)、
+// Windows C# (.NET 8) 对接 catrtc-gateway 的 token、fallback 和 telemetry 接口、
 // JWT 提前 120s 续期定时器及双引擎 (< 1.5s) 无感热降级路由器。权威规范见 kb/01 与 kb/03。
 
 using System;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
-using System.Text;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
@@ -21,37 +22,53 @@ public sealed record CatFallbackDecision(
 
 public sealed class CatGatewayClient : IDisposable
 {
+    private static readonly JsonSerializerOptions WireOptions = new(JsonSerializerDefaults.Web)
+    {
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    };
+    private readonly Uri _baseUri;
     private readonly HttpClient _http;
     private readonly bool _disposeHttp;
 
     public CatGatewayClient(Uri baseUri, HttpClient? httpClient = null)
     {
-        if (httpClient is not null)
+        ArgumentNullException.ThrowIfNull(baseUri);
+        if (!baseUri.IsAbsoluteUri || baseUri.Scheme is not ("https" or "http") ||
+            baseUri.Query.Length > 0 || baseUri.Fragment.Length > 0 || baseUri.UserInfo.Length > 0)
+            throw new ArgumentException("Expected an HTTP(S) gateway base URL.", nameof(baseUri));
+
+        _baseUri = new Uri(baseUri.AbsoluteUri.TrimEnd('/') + "/");
+        _disposeHttp = httpClient is null;
+        _http = httpClient ?? new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
         {
-            _http = httpClient;
-            _http.BaseAddress ??= baseUri;
-            _disposeHttp = false;
-        }
-        else
-        {
-            _http = new HttpClient { BaseAddress = baseUri, Timeout = TimeSpan.FromSeconds(4) };
-            _disposeHttp = true;
-        }
+            Timeout = TimeSpan.FromSeconds(4)
+        };
     }
 
+    private HttpRequestMessage Request(string path, string uid, string roomId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(uid);
+        ArgumentException.ThrowIfNullOrWhiteSpace(roomId);
+        var req = new HttpRequestMessage(HttpMethod.Post, new Uri(_baseUri, path));
+        req.Headers.Add("X-Keke-UID", uid);
+        return req;
+    }
+
+    /// <summary>Production seat grants belong to the business service. Only an isolated development gateway honors developmentSeat.</summary>
     public async Task<CatRtcConfig> FetchJoinConfigAsync(
         string uid,
         string roomId,
         string scene = "party_voice",
-        string deviceModel = "Windows-PC",
-        string osVersion = "Win11",
-        bool preferSoundCard = true,
+        string? deviceModel = null,
+        string? osVersion = null,
+        bool preferSoundCard = false,
         bool isHost = false,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool? developmentSeat = null)
     {
-        using var req = new HttpRequestMessage(HttpMethod.Post, "v2/rtc/token");
-        req.Headers.Add("X-Keke-UID", uid);
+        using var req = Request("v2/rtc/token", uid, roomId);
         if (isHost) req.Headers.Add("X-Keke-Is-Host", "true");
+        if (developmentSeat.HasValue) req.Headers.Add("X-Keke-On-Mic", developmentSeat.Value ? "true" : "false");
         req.Content = JsonContent.Create(new
         {
             room_id = roomId,
@@ -59,18 +76,16 @@ public sealed class CatGatewayClient : IDisposable
             platform = "windows",
             sdk_version = "1.0.0",
             device_model = deviceModel,
-            os_version = osVersion,
+            os_version = osVersion ?? RuntimeInformation.OSDescription,
             prefer_sound_card = preferSoundCard
-        });
+        }, options: WireOptions);
 
         using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
         var env = await resp.Content.ReadFromJsonAsync<GatewayEnvelope<TokenDataDto>>(cancellationToken: ct).ConfigureAwait(false);
-        if (env is null || env.Code != 0 || env.Data is null)
-        {
-            throw new InvalidOperationException($"catrtc-gateway /v2/rtc/token error: code={env?.Code} msg={env?.Message}");
-        }
-        return env.Data.ToRtcConfig();
+        if (env?.Code != 0 || env.Data is null)
+            throw new InvalidOperationException($"Token request rejected (code {env?.Code}).");
+        return env.Data.ToRtcConfig(uid, roomId);
     }
 
     public async Task<CatFallbackDecision> ReportFallbackAsync(
@@ -82,8 +97,7 @@ public sealed class CatGatewayClient : IDisposable
         bool isHost = false,
         CancellationToken ct = default)
     {
-        using var req = new HttpRequestMessage(HttpMethod.Post, "v2/rtc/fallback");
-        req.Headers.Add("X-Keke-UID", uid);
+        using var req = Request("v2/rtc/fallback", uid, roomId);
         if (isHost) req.Headers.Add("X-Keke-Is-Host", "true");
         req.Content = JsonContent.Create(new
         {
@@ -96,7 +110,7 @@ public sealed class CatGatewayClient : IDisposable
         using HttpResponseMessage resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
         var env = await resp.Content.ReadFromJsonAsync<GatewayEnvelope<FallbackDataDto>>(cancellationToken: ct).ConfigureAwait(false);
-        if (env?.Data is null)
+        if (env?.Code != 0 || env.Data is null)
         {
             return new CatFallbackDecision(false, "catrtc", "empty_response", null);
         }
@@ -104,64 +118,66 @@ public sealed class CatGatewayClient : IDisposable
             env.Data.FallbackTriggered,
             env.Data.Provider,
             env.Data.Reason,
-            env.Data.Session?.ToRtcConfig());
+            env.Data.Session?.ToRtcConfig(uid, roomId));
     }
 
+    /// <summary>
+    /// Report a connected session using its current room token. Supply a snapshot on join
+    /// and stats. The caller serializes events and handles upload failures off the audio thread.
+    /// </summary>
     public async Task ReportTelemetryAsync(
-        string uid,
-        string roomId,
-        string evt = "stats",
-        string role = "broadcaster",
-        bool muted = false,
-        int audioLevel = 0,
-        bool bgmPlaying = false,
-        int rttMs = 18,
-        int jitterMs = 2,
-        double txLossPct = 0.0,
-        double rxLossPct = 0.0,
-        double txBitrateKbps = 192.0,
-        double rxBitrateKbps = 128.0,
-        string audioRoute = "usb_soundcard",
-        bool aecEnabled = false,
-        string audioProfile = "studio_direct",
-        string deviceModel = "Windows-PC",
-        string osVersion = "Win11",
-        string networkType = "ethernet",
-        CancellationToken ct = default)
+        CatRtcConfig session, string evt, CatMediaSample? sample, CancellationToken ct = default)
     {
-        try
+        if (session.Provider != "catrtc" || string.IsNullOrWhiteSpace(session.Token))
+            throw new ArgumentException("CatRTC room token required.", nameof(session));
+        if (evt is not ("join" or "stats" or "leave"))
+            throw new ArgumentOutOfRangeException(nameof(evt));
+        if (evt == "leave") sample = null;
+        else ArgumentNullException.ThrowIfNull(sample);
+
+        using var req = Request("v2/rtc/telemetry", session.Uid, session.RoomId);
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", session.Token);
+        req.Content = JsonContent.Create(new
         {
-            using var req = new HttpRequestMessage(HttpMethod.Post, "v2/rtc/telemetry");
-            req.Headers.Add("X-Keke-UID", uid);
-            req.Content = JsonContent.Create(new
+            room_id = session.RoomId,
+            uid = session.Uid,
+            @event = evt,
+            role = sample?.Role switch
             {
-                room_id = roomId,
-                uid,
-                @event = evt,
-                role,
-                muted,
-                audio_level = audioLevel,
-                bgm_playing = bgmPlaying,
-                rtt_ms = rttMs,
-                jitter_ms = jitterMs,
-                tx_loss_pct = txLossPct,
-                rx_loss_pct = rxLossPct,
-                tx_bitrate_kbps = txBitrateKbps,
-                rx_bitrate_kbps = rxBitrateKbps,
-                audio_route = audioRoute,
-                aec_enabled = aecEnabled,
-                audio_profile = audioProfile,
-                platform = "windows",
-                device_model = deviceModel,
-                os_version = osVersion,
-                network_type = networkType
-            });
-            using HttpResponseMessage _ = await _http.SendAsync(req, ct).ConfigureAwait(false);
-        }
-        catch
-        {
-            // Telemetry is best-effort and must never interrupt real-time audio.
-        }
+                CatRole.Broadcaster => "broadcaster",
+                CatRole.Audience => "audience",
+                null => null,
+                _ => throw new ArgumentOutOfRangeException(nameof(sample))
+            },
+            muted = sample?.Muted,
+            audio_level = sample?.AudioLevel,
+            bgm_playing = sample?.BgmPlaying,
+            rtt_ms = sample?.RttMs,
+            jitter_ms = sample?.JitterMs,
+            tx_loss_pct = sample?.TxLossPct,
+            rx_loss_pct = sample?.RxLossPct,
+            tx_bitrate_kbps = sample?.TxKbps,
+            rx_bitrate_kbps = sample?.RxKbps,
+            audio_session_mode = sample?.AudioMode,
+            audio_input = sample?.Input,
+            sample_rate_hz = sample?.SampleRateHz,
+            audio_route = sample?.Route,
+            aec_enabled = sample?.AecEnabled,
+            audio_profile = session.AudioProfile switch
+            {
+                CatAudioProfile.VoiceChat => "voice_chat",
+                CatAudioProfile.MusicStereo => "music_stereo",
+                CatAudioProfile.StudioDirect => "studio_direct",
+                _ => throw new ArgumentOutOfRangeException(nameof(session))
+            },
+            platform = "windows",
+            os_version = RuntimeInformation.OSDescription,
+            network_type = sample?.Network
+        }, options: WireOptions);
+        using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        resp.EnsureSuccessStatusCode();
+        var ack = await resp.Content.ReadFromJsonAsync<GatewayEnvelope<JsonElement>>(cancellationToken: ct).ConfigureAwait(false);
+        if (ack?.Code != 0) throw new InvalidOperationException($"Telemetry rejected (code {ack?.Code}).");
     }
 
     public void Dispose()
@@ -171,29 +187,48 @@ public sealed class CatGatewayClient : IDisposable
 
     private sealed class GatewayEnvelope<T>
     {
-        [JsonPropertyName("code")] public int Code { get; set; }
-        [JsonPropertyName("message")] public string Message { get; set; } = "";
+        [JsonPropertyName("code")] public int Code { get; set; } = -1;
         [JsonPropertyName("data")] public T? Data { get; set; }
     }
 
     private sealed class TokenDataDto
     {
-        [JsonPropertyName("provider")] public string Provider { get; set; } = "catrtc";
+        [JsonPropertyName("provider")] public string Provider { get; set; } = "";
         [JsonPropertyName("room_id")] public string RoomId { get; set; } = "";
         [JsonPropertyName("uid")] public string Uid { get; set; } = "";
         [JsonPropertyName("token")] public string Token { get; set; } = "";
         [JsonPropertyName("catrtc_config")] public CatCfgDto? CatConfig { get; set; }
         [JsonPropertyName("encryption")] public EncDto? Encryption { get; set; }
 
-        public CatRtcConfig ToRtcConfig()
+        private static bool IsSignalEndpoint(string? url) =>
+            Uri.TryCreate(url, UriKind.Absolute, out var uri) &&
+            uri.Scheme is "ws" or "wss" && uri.Host.Length > 0 && uri.UserInfo.Length == 0;
+
+        public CatRtcConfig ToRtcConfig(string uid, string roomId)
         {
+            if (Uid != uid || RoomId != roomId || Provider is not ("catrtc" or "agora") ||
+                string.IsNullOrWhiteSpace(Token))
+                throw new InvalidOperationException("Invalid session or mismatched room identity.");
+            if (Provider == "catrtc")
+            {
+                if (!IsSignalEndpoint(CatConfig?.WsUrl) ||
+                    (CatConfig?.BackupWsUrl is { Length: > 0 } backup && !IsSignalEndpoint(backup)))
+                    throw new InvalidOperationException("Invalid CatRTC signaling endpoint.");
+                if (!CatTokenExpiryMonitor.IsForSession(Token, uid, roomId))
+                    throw new InvalidOperationException("Expired or mismatched room token.");
+            }
+
             CatAudioProfile prof = CatConfig?.AudioProfile switch
             {
                 "voice_chat" => CatAudioProfile.VoiceChat,
-                "music_stereo" => CatAudioProfile.MusicStereo,
-                _ => CatAudioProfile.StudioDirect
+                "studio_direct" => CatAudioProfile.StudioDirect,
+                _ => CatAudioProfile.MusicStereo
             };
             bool encOn = Encryption?.Enabled == true;
+            if (encOn && (Encryption!.Mode is not (null or "aes-128-gcm") ||
+                string.IsNullOrWhiteSpace(Encryption.Key) || string.IsNullOrWhiteSpace(Encryption.Salt)))
+                throw new InvalidOperationException("Missing or unsupported room encryption settings.");
+
             return new CatRtcConfig(
                 Provider: Provider,
                 RoomId: RoomId,
@@ -203,7 +238,7 @@ public sealed class CatGatewayClient : IDisposable
                 BackupWsUrl: CatConfig?.BackupWsUrl,
                 AudioProfile: prof,
                 EncryptionKey: encOn ? Encryption?.Key : null,
-                EncryptionSalt: encOn ? (Encryption?.Salt ?? "keke_rtc_salt_v1") : null);
+                EncryptionSalt: encOn ? Encryption?.Salt : null);
         }
     }
 
@@ -217,6 +252,7 @@ public sealed class CatGatewayClient : IDisposable
     private sealed class EncDto
     {
         [JsonPropertyName("enabled")] public bool Enabled { get; set; }
+        [JsonPropertyName("mode")] public string? Mode { get; set; }
         [JsonPropertyName("key")] public string? Key { get; set; }
         [JsonPropertyName("salt")] public string? Salt { get; set; }
     }
@@ -233,47 +269,85 @@ public sealed class CatGatewayClient : IDisposable
 public sealed class CatTokenExpiryMonitor : IDisposable
 {
     public const int PreExpiryLeadSeconds = 120;
+    private readonly object _sync = new();
     private Timer? _timer;
 
-    public static long? ParseExpirationUnix(string jwt)
+    // Only read JWT hints locally. Authority to join or publish remains with the gateway and SFU.
+    private sealed record Grant(
+        [property: JsonPropertyName("room")] string? Room,
+        [property: JsonPropertyName("roomJoin")] bool RoomJoin);
+    private sealed record Claims(
+        [property: JsonPropertyName("exp")] long? Expiration,
+        [property: JsonPropertyName("sub")] string? Subject,
+        [property: JsonPropertyName("video")] Grant? Video);
+
+    private static Claims? ParseClaims(string jwt)
     {
+        if (string.IsNullOrWhiteSpace(jwt)) return null;
         string[] parts = jwt.Split('.');
-        if (parts.Length != 3) return null;
+        if (parts.Length != 3 || parts[0].Length == 0 || parts[2].Length == 0) return null;
         try
         {
             string b64 = parts[1].Replace('-', '+').Replace('_', '/');
-            int pad = (4 - (b64.Length % 4)) % 4;
-            if (pad > 0) b64 += new string('=', pad);
-            byte[] jsonBytes = Convert.FromBase64String(b64);
-            using var doc = JsonDocument.Parse(jsonBytes);
-            if (doc.RootElement.TryGetProperty("exp", out JsonElement expEl) && expEl.TryGetInt64(out long exp))
-            {
-                return exp;
-            }
+            b64 = b64.PadRight(b64.Length + (4 - b64.Length % 4) % 4, '=');
+            return JsonSerializer.Deserialize<Claims>(Convert.FromBase64String(b64));
         }
-        catch { /* non-JWT token (e.g. Agora 007 token) */ }
-        return null;
+        catch (FormatException) { return null; }
+        catch (JsonException) { return null; }
     }
+
+    public static long? ParseExpirationUnix(string jwt) => ParseClaims(jwt)?.Expiration;
+
+    internal static bool IsForSession(string jwt, string uid, string roomId) =>
+        ParseClaims(jwt) is { Expiration: long exp, Subject: string subject,
+            Video: { RoomJoin: true, Room: string room } } &&
+        exp > DateTimeOffset.UtcNow.ToUnixTimeSeconds() && uid == subject && roomId == room;
 
     public void Schedule(string jwt, Action onWillExpire)
     {
-        Cancel();
-        long? expUnix = ParseExpirationUnix(jwt);
-        if (expUnix is null) return;
-
-        long nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        long delayMs = Math.Max(20L, ((expUnix.Value - PreExpiryLeadSeconds) - nowUnix) * 1000L);
-        _timer = new Timer(_ =>
+        ArgumentNullException.ThrowIfNull(onWillExpire);
+        var expiry = ParseExpirationUnix(jwt);
+        lock (_sync)
         {
-            Cancel();
-            onWillExpire();
-        }, null, delayMs, Timeout.Infinite);
+            _timer?.Dispose();
+            _timer = null;
+            if (expiry is not long exp || exp < 0 || exp > DateTimeOffset.MaxValue.ToUnixTimeSeconds())
+                return;
+
+            long due = (exp - PreExpiryLeadSeconds) * 1000L;
+            long Remaining() => due - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            // The timer API cannot accept due times above UInt32.MaxValue - 1 ms.
+            long DelayMs() => Math.Clamp(Remaining(), 20L, uint.MaxValue - 1L);
+
+            Timer? timer = null;
+            timer = new Timer(_ =>
+            {
+                lock (_sync)
+                {
+                    // A callback queued before a refresh must not cancel the replacement timer.
+                    if (timer == null || !ReferenceEquals(_timer, timer)) return;
+                    if (Remaining() > 0)
+                    {
+                        timer.Change(DelayMs(), Timeout.Infinite);
+                        return;
+                    }
+                    _timer = null;
+                    timer.Dispose();
+                }
+                onWillExpire();
+            }, null, Timeout.Infinite, Timeout.Infinite);
+            _timer = timer;
+            timer.Change(DelayMs(), Timeout.Infinite);
+        }
     }
 
     public void Cancel()
     {
-        _timer?.Dispose();
-        _timer = null;
+        lock (_sync)
+        {
+            _timer?.Dispose();
+            _timer = null;
+        }
     }
 
     public void Dispose() => Cancel();

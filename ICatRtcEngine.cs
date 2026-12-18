@@ -4,7 +4,6 @@
 
 using System;
 using System.Collections.Generic;
-using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 
 namespace Keke.CatRTC.Net;
@@ -76,8 +75,7 @@ public interface ICatRtcEngine : IAsyncDisposable
     void SetOutputDevice(string deviceId);
 
     /// <summary>
-    /// 使用 Win10(2004+)/Win11 ActivateAudioInterfaceAsync 仅捕获指定播放器进程(如网易云/QQ音乐)音频混入推流，
-    /// 彻底避免把房间队友语音或系统提示音录进去产生回声。
+    /// 预留接口，当前房间不支持进程伴奏。规划使用 Win10(2004+)/Win11 ActivateAudioInterfaceAsync 仅捕获指定播放器进程(如网易云/QQ音乐)音频混入推流，
     /// </summary>
     bool StartProcessLoopback(uint targetProcessId, int publishVolume = 80);
     void StopProcessLoopback();
@@ -95,37 +93,4 @@ public interface ICatRtcEngine : IAsyncDisposable
     bool PlayEffect(string key, string filePath, int loops = 1, int volume = 100);
     void SetEffectVolume(string key, int volume);
     void StopEffect(string key);
-}
-
-/// <summary>
-/// 与底层 Rust livekit-ffi (catrtc_ffi.dll) 零拷贝交互的原生 P/Invoke 声明 (.NET 8 LibraryImport)。
-/// 实时音频线程必须传入固定内存指针，严禁在 10ms 回调中分配托管堆数组触发 GC。
-/// </summary>
-internal static partial class CatRtcNativeFfi
-{
-    private const string DllName = "catrtc_ffi";
-
-    [LibraryImport(DllName, EntryPoint = "catrtc_engine_create", StringMarshalling = StringMarshalling.Utf8)]
-    internal static partial IntPtr CreateEngine(string jsonOptions);
-
-    [LibraryImport(DllName, EntryPoint = "catrtc_push_stereo_f32_10ms")]
-    internal static unsafe partial int PushStereoFloat32Frame10Ms(
-        IntPtr engineHandle,
-        float* interleavedStereo48kPcm, // 固定 480 frames * 2 channels = 960 floats
-        int framesPerChannel);
-
-    [LibraryImport(DllName, EntryPoint = "catrtc_pull_playout_stereo_f32_10ms")]
-    internal static unsafe partial int PullPlayoutStereoFloat32Frame10Ms(
-        IntPtr engineHandle,
-        float* outInterleavedStereo48kPcm,
-        int framesPerChannel);
-
-    [LibraryImport(DllName, EntryPoint = "catrtc_set_mic_enabled")]
-    internal static partial int SetMicEnabled(IntPtr engineHandle, int enabled);
-
-    [LibraryImport(DllName, EntryPoint = "catrtc_update_token", StringMarshalling = StringMarshalling.Utf8)]
-    internal static partial int UpdateToken(IntPtr engineHandle, string tokenUtf8);
-
-    [LibraryImport(DllName, EntryPoint = "catrtc_engine_destroy")]
-    internal static partial void DestroyEngine(IntPtr engineHandle);
 }

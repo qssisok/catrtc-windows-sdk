@@ -8,33 +8,9 @@ permissions:
   contents: read
 jobs:
   package:
-    runs-on: windows-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '8.0.x'
-      - name: Build x64 runtime
-        run: |
-          cargo build --release --manifest-path native-ffi/Cargo.toml
-          New-Item -ItemType Directory -Force runtimes/win-x64/native | Out-Null
-          Copy-Item native-ffi/target/release/catrtc_ffi.dll runtimes/win-x64/native/
-      - run: dotnet pack CatRTC.Net.csproj -c Release -o artifacts
-      - name: Install the package in a consumer and run self-checks
-        run: |
-          dotnet nuget add source "$pwd/artifacts" --name local-catrtc
-          dotnet restore Tests/SelfChecks.csproj
-          dotnet run --project Tests/SelfChecks.csproj -c Release --no-restore
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows-nuget
-          path: artifacts/*.nupkg
-          if-no-files-found: error
-  consumer:
     if: github.ref == 'refs/heads/main'
     runs-on: windows-latest
-    timeout-minutes: 12
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,35 +18,64 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
-      - name: Install the public version without credentials and run native checks
-        working-directory: Tests
+      - run: dotnet pack CatRTC.Net.csproj -c Release -o artifacts
+      - name: Consume the candidate from a clean NuGet cache
         run: |
-          $env:NUGET_PACKAGES = Join-Path $env:RUNNER_TEMP 'catrtc-public-packages'
-          dotnet remove package Keke.CatRTC.Net
-          dotnet new nugetconfig
-          dotnet nuget add source https://qssisok.github.io/CatRTCKit/nuget/index.json --name CatRTC --configfile .\nuget.config
-          dotnet add package Keke.CatRTC.Net --version 1.0.0-alpha.1
-          if ($LASTEXITCODE) { throw "Cannot restore the public SDK" }
-          $file = Join-Path $env:NUGET_PACKAGES 'keke.catrtc.net/1.0.0-alpha.1/keke.catrtc.net.1.0.0-alpha.1.nupkg'
-          if ((Get-FileHash $file).Hash -ne '4064d555f647a973f2b0e371d5eeabbfe05fc47cb61e3352c44a693640b3008b') { throw "Unexpected package" }
-          dotnet run -c Release --no-restore
+          $env:NUGET_PACKAGES = Join-Path $env:RUNNER_TEMP 'test-packages'
+          dotnet nuget add source "$pwd/artifacts" --name local-catrtc
+          if ($LASTEXITCODE) { throw "Cannot add source" }
+          dotnet restore Tests/SelfChecks.csproj
+          if ($LASTEXITCODE) { throw "Restore failed" }
+          $package = Get-Item artifacts/*.nupkg
+          $installed = Get-ChildItem "$env:NUGET_PACKAGES/keke.catrtc.net" -Filter *.nupkg -Recurse
+          if ((Get-FileHash $package).Hash -ne (Get-FileHash $installed).Hash) { throw "Unexpected package" }
+          Get-FileHash $package | Format-List
+          dotnet build Tests/SelfChecks.csproj -c Release --no-restore
+      - name: Test two encrypted audio tracks, playback, seat and mute on Windows x64
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'server.zip'
+          $dir = Join-Path $env:RUNNER_TEMP 'test-sfu'
+          curl.exe -fsSL --retry 3 https://github.com/livekit/livekit/releases/download/v1.14.1/livekit_1.14.1_windows_amd64.zip -o $zip
+          if ($LASTEXITCODE) { throw "Download failed" }
+          $sha256 = 'e97e314cde8907ed0a99aebca43f569f9e1ddb0a04e995c37bd04c4acf202734'
+          if ((Get-FileHash $zip).Hash -ne $sha256) { throw "Server hash mismatch" }
+          Expand-Archive $zip $dir
+          $server = Get-ChildItem $dir -Filter '*.exe' -Recurse | Where-Object Name -Like 'livekit*' | Select-Object -First 1
+          $proc = Start-Process -FilePath $server.FullName -WorkingDirectory $pwd -ArgumentList @('--dev','--config','Tests/room.yaml') -PassThru -RedirectStandardOutput "$dir/server.log" -RedirectStandardError "$dir/server.err"
+          try {
+            Start-Sleep -Seconds 3
+            if ($proc.HasExited) { Get-Content "$dir/server.err"; throw "Server failed" }
+            $env:RUST_LOG = 'error'
+            dotnet Tests/bin/Release/net8.0-windows10.0.20348.0/SelfChecks.dll --room-smoke
+            if ($LASTEXITCODE) { throw "Media self-check failed" }
+          } finally {
+            if (!$proc.HasExited) { Stop-Process -Id $proc.Id }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-nuget
+          path: artifacts/*.nupkg
+          if-no-files-found: error
   publish:
-    needs: package
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
+      actions: read
       contents: write
       packages: write
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: windows-nuget
-      - name: Publish tested NuGet package
+      - name: Promote the exact Windows-tested package for this commit
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
+          run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/publish-nuget.yml/runs?branch=main&event=push&status=success&head_sha=$GITHUB_SHA" --jq '.workflow_runs[0].id // empty')
+          test -n "$run_id"
+          gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name windows-nuget --dir verified
+          cd verified
           pkg="Keke.CatRTC.Net.${GITHUB_REF_NAME#v}.nupkg"
           test -s "$pkg"
-          sha256sum "$pkg" > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" "$pkg" SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --title "CatRTC Windows $GITHUB_REF_NAME" --notes "Windows x64, .NET 8. Device, PCM and gateway preview. Remote audio is not yet available. See README for installation."
+          sha256sum "$pkg" | tee SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" "$pkg" SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag --title "CatRTC Windows $GITHUB_REF_NAME" --notes "Windows x64, .NET 8. WASAPI shared media, encrypted voice rooms, seat and mute controls, per-track statistics. Windows audio test used injected PCM. See README for integration and hardware checks. Tested artifact from https://github.com/$GITHUB_REPOSITORY/actions/runs/$run_id"
           dotnet nuget push "$pkg" --api-key "$GH_TOKEN" --source "https://nuget.pkg.github.com/$GITHUB_REPOSITORY_OWNER/index.json" --skip-duplicate
