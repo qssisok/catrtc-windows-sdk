@@ -1,12 +1,12 @@
 {
-  "run": 50736651288,
-  "commit": "847e0ddd1f99f85dd7d7943a9c88f62588513025",
+  "run": 50738924028,
+  "commit": "4dc4a5197090ebf03e05e347c79113b90282fe51",
   "sha256": {
-    "mac-arm64/THIRD-PARTY-NOTICES.txt": "8c911c95fa68ee0eedfb24237b23328661b668a87a798c516810ea71610e5640",
-    "mac-arm64/build.json": "5c9b0bdbf48c5f8552f2f44566f5117d30ab3ca415515f3452d97c334bf76421",
-    "mac-arm64/libcatrtc_livekit_ffi.dylib": "900440a0e6a89b25d3d5a70375f8e9fdfde8ed5faf6d3dfa8d3b1b8d9611bf3d",
-    "win-x64/THIRD-PARTY-NOTICES.txt": "64227be7fa45ec6c1de82c10704e17749ec07b9a38f80452e69060a2ec1cba7a",
-    "win-x64/build.json": "18d4e3ad4df8db67068a25d4b1e348d64f908a2678d79642c64675a7ad8252e9",
-    "win-x64/catrtc_livekit_ffi.dll": "f01c1174de33d12701685fe434559cad4b359d50f9ecf624de349b92a39d6dc0"
+    "mac-arm64/THIRD-PARTY-NOTICES.txt": "c875d374f6b61dc2495098e2ae2706480d0b2175ffbf311a004e2158299b96fa",
+    "mac-arm64/build.json": "7aea2d5c3735f4e4d88b2212dcecdf769cbe6b769821d22e7fae5c9bd9a77dcc",
+    "mac-arm64/libcatrtc_livekit_ffi.dylib": "7eac46b0b9d37222c31e6b276ab1821d60c86d0ebeca24faca8250250e169749",
+    "win-x64/THIRD-PARTY-NOTICES.txt": "d66f1d9a542b9056d67bdb2be520676b0482f31569011ec107606eb8f22175a6",
+    "win-x64/build.json": "329772cbdc36fcd5db352e4f3ebf67a117a34b673ffced7720986fa6ee8d1f01",
+    "win-x64/catrtc_livekit_ffi.dll": "8c0cb4deb23945489e08b1d3928a9cfdfc4e80fe61c33cc93f572c2f63491326"
   }
 }
