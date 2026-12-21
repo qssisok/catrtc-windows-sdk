@@ -58,7 +58,13 @@ jobs:
             Where-Object { $_ -match '^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)' } |
             Select-Object -First 1
           if (!$ip) { throw "No local private IPv4 candidate on runner" }
-          $proc = Start-Process -FilePath $server.FullName -WorkingDirectory $pwd -ArgumentList @('--dev','--config','Tests/room.yaml','--node-ip',$ip) -PassThru -RedirectStandardOutput "$dir/server.log" -RedirectStandardError "$dir/server.err"
+          $config = Get-Content -Raw Tests/room.yaml
+          $config = $config.Replace('node_ip: 127.0.0.1', "node_ip: $ip").Replace('enable_loopback_candidate: true','enable_loopback_candidate: false')
+          if (!$config.Contains("node_ip: $ip") -or !$config.Contains('bind_addresses: ["127.0.0.1"]')) {
+            throw "Unexpected local test configuration"
+          }
+          Set-Content -Path "$dir/room.yaml" -Value $config -Encoding utf8NoBOM
+          $proc = Start-Process -FilePath $server.FullName -WorkingDirectory $pwd -ArgumentList @('--dev','--config',"`"$dir/room.yaml`"") -PassThru -RedirectStandardOutput "$dir/server.log" -RedirectStandardError "$dir/server.err"
           try {
             Start-Sleep -Seconds 3
             if ($proc.HasExited) { Get-Content "$dir/server.err"; throw "Server failed" }
