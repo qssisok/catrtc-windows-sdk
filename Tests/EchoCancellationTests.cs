@@ -226,10 +226,13 @@ internal static class EchoCancellationTests
         var delayed = new short[Frame];
         var history = new short[Frame * 18];
         var speech = new short[Frame + Frame / 2];
+        var path = new double[speech.Length];
+        var delayedPath = new double[Frame];
         var random = new Random(841);
         int head = 0, pos = 0;
         double before = 0, after = 0, reference = 0, product = 0, leaked = 0, farOnly = 0;
         double filtered = 0, phase = 0;
+        double outputEcho = 0, nearEcho = 0, echoEnergy = 0;
         for (int tick = 0; tick < 800; ++tick)
         {
             bool speaking = tick is >= 200 and < 600;
@@ -248,6 +251,8 @@ internal static class EchoCancellationTests
                     (Math.Sin(phase) + .5 * Math.Sin(5 * phase) + .25 * Math.Sin(11 * phase)) : 0;
                 capture[i] = (short)(voice + echo);
                 delayed[i] = speech[pos];
+                delayedPath[i] = path[pos];
+                path[pos] = echo;
                 output[i] = (short)(speech[pos] * .1);
                 if (tick is >= 210 and < 600)
                 {
@@ -267,6 +272,9 @@ internal static class EchoCancellationTests
                     after += (double)output[i] * output[i];
                     // The 15 ms dry reference is the voice one and a half blocks before this block.
                     product += (double)output[i] * delayed[i];
+                    outputEcho += output[i] * delayedPath[i];
+                    nearEcho += delayed[i] * delayedPath[i];
+                    echoEnergy += delayedPath[i] * delayedPath[i];
                 }
                 if (tick is >= 20 and < 200 or >= 603 and < 740)
                 {
@@ -279,9 +287,14 @@ internal static class EchoCancellationTests
         double db(double v) => 10 * Math.Log10(Math.Max(v, 1) / reference);
         double correlation = product / Math.Sqrt(Math.Max(1, reference * after));
         double erle = 10 * Math.Log10(farOnly / Math.Max(1, leaked));
+        // Regress the guarded output onto the known echo after removing its projection
+        // onto the independent dry speech. This is a double-talk leakage check, not ERLE.
+        double projection = (outputEcho - nearEcho * product / reference)
+            / Math.Max(1, echoEnergy - nearEcho * nearEcho / reference);
+        double echoGain = 20 * Math.Log10(Math.Max(1e-6, Math.Abs(projection)));
         Console.WriteLine($"AEC speech guard injected={db(before):F2}dB protected={db(after):F2}dB " +
-            $"r={correlation:F3} far-only residual energy={leaked:F0}");
-        if (db(after) < -5 || db(after) > 2 || correlation < .80 || erle < 30)
+            $"r={correlation:F3} echo-projection={echoGain:F2}dB far-only residual energy={leaked:F0}");
+        if (db(after) < -5 || db(after) > 2 || correlation < .90 || echoGain > -15 || erle < 30)
             throw new InvalidOperationException("Weak double-talk protection or false near speech");
         Array.Clear(output);
         guard.Capture(capture, false);

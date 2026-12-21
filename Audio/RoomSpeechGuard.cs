@@ -16,6 +16,9 @@ internal sealed class RoomSpeechGuard
     private readonly float[] _pending = new float[Alignment], _aligned = new float[Frame];
     private readonly bool[] _accepted = new bool[Alignment], _selected = new bool[Frame];
     private int _cursor, _length, _read;
+    private readonly RoomAcousticModel _model = new();
+    private readonly float[] _projection = new float[Frame];
+    private double _powerIn, _powerOut;
     private float _mix;
     private int _active;
     private int _lag, _confidence;
@@ -38,6 +41,7 @@ internal sealed class RoomSpeechGuard
             int p = _cursor / Step - 1;
             _low[p] = _low[p + History / Step] = sum / Step;
         }
+        _model.Reference(_far.AsSpan(_cursor - Frame, Frame));
         if (_cursor == History) _cursor = 0;
         _length = Math.Min(History, _length + Frame);
     }
@@ -119,6 +123,8 @@ internal sealed class RoomSpeechGuard
         {
             _length = 0;
             _mix = 0;
+            _model.Clear();
+            _powerIn = _powerOut = 0;
             _active = _confidence = 0;
             Array.Clear(_pending);
             Array.Clear(_aligned);
@@ -140,6 +146,7 @@ internal sealed class RoomSpeechGuard
             _candidate[i] = samples[i];
             input += (double)samples[i] * samples[i];
         }
+        _model.Track(_candidate);
         // Reject quiet/no-reference blocks. Project up to three delayed render
         // components out of the mic before deciding whether near speech is present.
         double typical = farTotal * Frame / _length;
@@ -158,6 +165,19 @@ internal sealed class RoomSpeechGuard
         if (protect && remaining > Math.Max(typical * .19, farEnergy * .06)) _active = 16;
         else _active = Math.Max(0, _active - 1);
         protect &= _active > 0;
+        if (protect)
+        {
+            // Preserve the conservative single-block gate. Only after it accepts a
+            // near signal, try a multi-frame projection. Reject a stale path fit
+            // if subtracting it adds significant energy to this capture block.
+            for (int j = 0; j < Frame; ++j) _projection[j] = samples[j];
+            if (_model.Project(_projection, _far.AsSpan(History + _cursor - _length, _length)))
+            {
+                double projected = Energy(_projection);
+                if (projected < threshold) protect = false;
+                else if (projected < input * 1.15) _projection.CopyTo(_candidate, 0);
+            }
+        }
         for (int i = 0; i < Frame; i++)
         {
             _aligned[i] = _pending[_read];
@@ -179,12 +199,21 @@ internal sealed class RoomSpeechGuard
         }
         // Leave healthy AEC output alone. Blend in only a time-aligned candidate
         // when the measured attenuation on accepted samples is excessive.
+        // Compare recent energies, not a single vowel period. Fade in only on
+        // sustained attenuation beyond 7 dB. Keep some WebRTC output throughout.
+        _powerIn = _powerIn * .85 + candidate;
+        _powerOut = _powerOut * .85 + output;
         float target = candidate == 0 ? 0 :
-            (float)Math.Clamp((.84 - Math.Sqrt(output / candidate)) / .32, 0, 1);
+            .88f * (float)Math.Clamp((.44 - Math.Sqrt(_powerOut / _powerIn)) / .20, 0, 1);
         if (target == 0 && _mix == 0) return;
         for (int i = 0; i < Frame; i++)
         {
-            float desired = _selected[i] ? target : 0;
+            // Fade out within the last accepted block. Never mix an unapproved
+            // mic sample while the gain is decaying after a near-end syllable.
+            if (!_selected[i]) { _mix = 0; continue; }
+            int ahead = i + 72;
+            bool held = ahead < Frame ? _selected[ahead] : _accepted[(_read + ahead - Frame) % Alignment];
+            float desired = held ? target : 0;
             _mix += (desired - _mix) * (desired > _mix ? .03f : .08f);
             if (_mix < .0001f) { _mix = 0; continue; }
             samples[i] = (short)Math.Clamp(MathF.Round(samples[i] + _mix * (_aligned[i] - samples[i])),
