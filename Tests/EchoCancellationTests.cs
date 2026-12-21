@@ -25,6 +25,7 @@ internal static class EchoCancellationTests
         CheckPath(57, reflection: true, channels: 2);
         CheckPath(38, reflection: true, channels: 2, changing: true);
         CheckResidualGuard();
+        CheckDoubleTalkProtection();
     }
 
     private static void CheckNoiseAndSpeech()
@@ -212,6 +213,80 @@ internal static class EchoCancellationTests
         double loss = 10 * Math.Log10(voiceIn / Math.Max(1, voiceOut));
         Console.WriteLine($"AEC residual only ERLE={erle:F1}dB double-talk loss={loss:F2}dB");
         if (erle < 8 || Math.Abs(loss) > 1) throw new InvalidOperationException("Residual echo guard");
+    }
+
+    // Force a 20 dB double-talk over-suppression in the nonlinear stage, while
+    // leaving a path-switching speaker reference and a dry control for comparison.
+    private static void CheckDoubleTalkProtection()
+    {
+        var guard = new RoomSpeechGuard();
+        var far = new short[Frame];
+        var capture = new short[Frame];
+        var output = new short[Frame];
+        var delayed = new short[Frame];
+        var history = new short[Frame * 18];
+        var speech = new short[Frame + Frame / 2];
+        var random = new Random(841);
+        int head = 0, pos = 0;
+        double before = 0, after = 0, reference = 0, product = 0, leaked = 0, farOnly = 0;
+        double filtered = 0, phase = 0;
+        for (int tick = 0; tick < 800; ++tick)
+        {
+            bool speaking = tick is >= 200 and < 600;
+            int delay = tick < 250 ? 43 : tick < 450 ? 79 : 54;
+            for (int i = 0; i < Frame; i++)
+            {
+                filtered = .82 * filtered + 4000 * (2 * random.NextDouble() - 1);
+                far[i] = tick < 740 ? (short)filtered : (short)0;
+                int p = head + history.Length - delay * 48;
+                double echo = .44 * history[p % history.Length] + .17 * history[(p - 13 * 48) % history.Length]
+                    - .10 * history[(p - 31 * 48) % history.Length];
+                history[head] = far[i];
+                head = (head + 1) % history.Length;
+                phase += Math.Tau * (208 + 45 * Math.Sin(.07 * tick)) / 48000;
+                double voice = speaking ? (3600 + 1600 * Math.Sin(.11 * tick)) *
+                    (Math.Sin(phase) + .5 * Math.Sin(5 * phase) + .25 * Math.Sin(11 * phase)) : 0;
+                capture[i] = (short)(voice + echo);
+                delayed[i] = speech[pos];
+                output[i] = (short)(speech[pos] * .1);
+                if (tick is >= 210 and < 600)
+                {
+                    reference += (double)speech[pos] * speech[pos];
+                    before += (double)output[i] * output[i];
+                }
+                speech[pos] = (short)voice;
+                pos = (pos + 1) % speech.Length;
+            }
+            guard.Reference(far, 1);
+            guard.Capture(capture, true);
+            guard.Protect(output);
+            for (int i = 0; i < Frame; ++i)
+            {
+                if (tick is >= 210 and < 600)
+                {
+                    after += (double)output[i] * output[i];
+                    // The 15 ms dry reference is the voice one and a half blocks before this block.
+                    product += (double)output[i] * delayed[i];
+                }
+                if (tick is >= 20 and < 200 or >= 603 and < 740)
+                {
+                    farOnly += (double)capture[i] * capture[i];
+                    leaked += (double)output[i] * output[i];
+                }
+                if (tick >= 780 && output[i] != 0) throw new InvalidOperationException("Silence leak");
+            }
+        }
+        double db(double v) => 10 * Math.Log10(Math.Max(v, 1) / reference);
+        double correlation = product / Math.Sqrt(Math.Max(1, reference * after));
+        double erle = 10 * Math.Log10(farOnly / Math.Max(1, leaked));
+        Console.WriteLine($"AEC speech guard injected={db(before):F2}dB protected={db(after):F2}dB " +
+            $"r={correlation:F3} far-only residual energy={leaked:F0}");
+        if (db(after) < -5 || db(after) > 2 || correlation < .80 || erle < 30)
+            throw new InvalidOperationException("Weak double-talk protection or false near speech");
+        Array.Clear(output);
+        guard.Capture(capture, false);
+        guard.Protect(output);
+        if (Array.Exists(output, v => v != 0)) throw new InvalidOperationException("Stale speech leak");
     }
 
     // Account for processing latency before comparing the input and output waveforms.

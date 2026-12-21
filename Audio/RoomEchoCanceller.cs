@@ -21,6 +21,7 @@ internal sealed class RoomEchoCanceller : IDisposable
     private readonly AudioProcessingModule _module;
     private readonly RoomNeuralSuppressor? _neural;
     private readonly RoomResidualEcho? _residual;
+    private readonly RoomSpeechGuard? _speech;
     private int _processed;
     internal bool? TakeNeuralStatus() => Interlocked.Exchange(ref _processed, 0) switch
     {
@@ -32,6 +33,7 @@ internal sealed class RoomEchoCanceller : IDisposable
         if (renderChannels is not (1 or 2)) throw new ArgumentOutOfRangeException(nameof(renderChannels));
         _echo = echo;
         _residual = echo ? new RoomResidualEcho() : null;
+        _speech = echo ? new RoomSpeechGuard() : null;
         RenderChannels = renderChannels;
         _renderSize = FrameLength * renderChannels;
         _queue = new short[QueueLength * _renderSize];
@@ -102,13 +104,16 @@ internal sealed class RoomEchoCanceller : IDisposable
         for (int i = 0; _echo && i < QueueLength && TryRead(); i++)
         {
             _residual?.Reference(_render.Data, RenderChannels);
+            _speech?.Reference(_render.Data, RenderChannels);
             _module.ProcessReverseStream(_render);
             processedReference = true;
         }
+        _speech?.Capture(samples, processedReference);
         samples.CopyTo(_capture.DataMutable);
         _module.ProcessStream(_capture);
         _capture.Data.CopyTo(samples);
         _residual?.Process(samples, processedReference);
+        _speech?.Protect(samples);
         if (_neural?.Process(samples) == true) Interlocked.Exchange(ref _processed, 2);
         else Interlocked.CompareExchange(ref _processed, 1, 0);
         SuppressionActive = true;
