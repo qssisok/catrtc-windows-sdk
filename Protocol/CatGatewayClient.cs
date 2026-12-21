@@ -54,6 +54,25 @@ public sealed class CatGatewayClient : IDisposable
     /// The room JWT is used exclusively for media and telemetry.</summary>
     public Func<CancellationToken, Task<string>>? BusinessTicketProvider { get; init; }
 
+    /// <summary>Optional new-room placement hint. Existing rooms follow the server lease.</summary>
+    public string? PreferredRegion { get; init; }
+
+    private readonly string? _carrier;
+
+    /// <summary>Optional, consented carrier brand from the host. Never inferred from IP, device or route.</summary>
+    public string? Carrier
+    {
+        get => _carrier;
+        init
+        {
+            if (string.IsNullOrWhiteSpace(value)) return;
+            string label = value.Trim();
+            if (label.Any(char.IsControl) || System.Text.Encoding.UTF8.GetByteCount(label) > 48)
+                throw new ArgumentException("Carrier must be a single label of at most 48 UTF-8 bytes.", nameof(Carrier));
+            _carrier = label;
+        }
+    }
+
     private async Task AuthorizeAsync(HttpRequestMessage req, CancellationToken ct)
     {
         if (BusinessTicketProvider == null) return;
@@ -112,6 +131,7 @@ public sealed class CatGatewayClient : IDisposable
             sdk_version = typeof(CatGatewayClient).Assembly.GetName().Version!.ToString(3),
             device_model = deviceModel,
             os_version = osVersion ?? RuntimeInformation.OSDescription,
+            preferred_region = string.IsNullOrWhiteSpace(PreferredRegion) ? null : PreferredRegion.Trim(),
             prefer_sound_card = preferSoundCard
         }, options: WireOptions);
 
@@ -170,13 +190,18 @@ public sealed class CatGatewayClient : IDisposable
     /// Report a connected session using its current room token. Supply a snapshot on join
     /// and stats. The caller serializes events and handles upload failures off the audio thread.
     /// </summary>
-    public async Task ReportTelemetryAsync(
+    public Task ReportTelemetryAsync(
+        CatRtcConfig session, string evt, CatMediaSample? sample, CancellationToken ct = default)
+        => ReportAndCheckRouteAsync(session, evt, sample, ct);
+
+    internal async Task<bool> ReportAndCheckRouteAsync(
         CatRtcConfig session, string evt, CatMediaSample? sample, CancellationToken ct = default)
     {
         if (session.Provider != "catrtc" || string.IsNullOrWhiteSpace(session.Token))
             throw new ArgumentException("CatRTC room token required.", nameof(session));
         if (evt is not ("join" or "stats" or "leave"))
             throw new ArgumentOutOfRangeException(nameof(evt));
+        var call = sample;
         if (evt == "leave") sample = null;
         else ArgumentNullException.ThrowIfNull(sample);
 
@@ -187,6 +212,13 @@ public sealed class CatGatewayClient : IDisposable
             room_id = session.RoomId,
             uid = session.Uid,
             @event = evt,
+            carrier = Carrier,
+            call_id = call?.CallId,
+            sample_seq = call?.SampleSeq,
+            join_ms = call?.JoinMs,
+            first_audio_ms = call?.FirstAudioMs,
+            reconnect_count = call?.ReconnectCount,
+            emitted_samples = sample?.EmittedSamples,
             role = sample?.Role switch
             {
                 CatRole.Broadcaster => "broadcaster",
@@ -255,6 +287,8 @@ public sealed class CatGatewayClient : IDisposable
         resp.EnsureSuccessStatusCode();
         var ack = await resp.Content.ReadFromJsonAsync<GatewayEnvelope<JsonElement>>(cancellationToken: ct).ConfigureAwait(false);
         if (ack?.Code != 0) throw new InvalidOperationException($"Telemetry rejected (code {ack?.Code}).");
+        return evt != "leave" && ack.Data.ValueKind == JsonValueKind.Object &&
+            ack.Data.TryGetProperty("rejoin_required", out var flag) && flag.ValueKind == JsonValueKind.True;
     }
 
     public void Dispose()
@@ -323,6 +357,8 @@ public sealed class CatGatewayClient : IDisposable
                 EncryptionSalt: encOn ? Encryption?.Salt : null)
             {
                 RouteVersion = RouteVersion,
+                Region = CatConfig?.Region,
+                NodeId = CatConfig?.NodeId,
                 StereoSupported = CatConfig?.StereoSupported == true
             };
         }
@@ -333,6 +369,8 @@ public sealed class CatGatewayClient : IDisposable
         [JsonPropertyName("ws_url")] public string? WsUrl { get; set; }
         [JsonPropertyName("backup_ws_url")] public string? BackupWsUrl { get; set; }
         [JsonPropertyName("audio_profile")] public string? AudioProfile { get; set; }
+        [JsonPropertyName("region")] public string? Region { get; set; }
+        [JsonPropertyName("node_id")] public string? NodeId { get; set; }
         [JsonPropertyName("stereo_supported")] public bool? StereoSupported { get; set; }
     }
 

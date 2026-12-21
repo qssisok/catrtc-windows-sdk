@@ -71,14 +71,16 @@ internal sealed class RoomReceiver : IDisposable
     private readonly IRoomAudio _audio;
     private readonly object _gate = new();
     private bool _closed;
+    private Action? _decoded;
     private long _frames;
     private int? _level, _channels;
     public readonly RemoteAudioTrack Track;
     public readonly RemoteTrackPublication Publication;
     public readonly string Uid;
     public RoomReceiver(RemoteAudioTrack track, RemoteTrackPublication publication, string uid,
-        IRoomAudio audio, Action<Exception> failed)
+        IRoomAudio audio, Action<Exception> failed, Action decoded)
     {
+        _decoded = decoded;
         Track = track;
         Publication = publication;
         Uid = uid;
@@ -101,7 +103,11 @@ internal sealed class RoomReceiver : IDisposable
         int level = CatRoomAudio.Level(pcm);
         lock (_gate)
         {
-            if (_closed || Publication.IsMuted) return;
+            if (_closed) return;
+            // Silence is decoded audio too. Timestamp the callback before speaker or mute filtering.
+            _decoded?.Invoke();
+            _decoded = null;
+            if (Publication.IsMuted) return;
             _channels = frame.NumChannels is 1 or 2 ? frame.NumChannels : null;
             _audio.ObserveDecoded(Uid, pcm, frame.NumChannels);
             _frames += frame.SamplesPerChannel;

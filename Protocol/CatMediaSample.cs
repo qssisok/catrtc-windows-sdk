@@ -26,6 +26,13 @@ public sealed record CatMediaSample(
     int? RenderedLevel = null,
     long RenderedFrames = 0)
 {
+    public string? CallId { get; init; }
+    public long? SampleSeq { get; init; }
+    public long? JoinMs { get; init; }
+    public long? FirstAudioMs { get; init; }
+    public int? ReconnectCount { get; init; }
+    public long? EmittedSamples { get; init; }
+
     public int? TxTargetKbps { get; init; }
     public string? NetworkState { get; init; }
     public bool? NsEnabled { get; init; }

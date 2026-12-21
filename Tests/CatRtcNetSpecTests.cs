@@ -216,6 +216,15 @@ public static class CatRtcNetSpecTests
             CatRtcEngine.Matches(before, before with { Uid = "bob" }) ||
             CatRtcEngine.Matches(before, before with { RoomId = "other" }))
             throw new InvalidOperationException("Wrong grant accepted on recovery");
+        var source = before with { NodeId = "node-a" };
+        var target = source with { NodeId = "node-b", RouteVersion = 13 };
+        if (!CatRtcEngine.AcceptGrant(source, target, true, 13) ||
+            !CatRtcEngine.AcceptGrant(source, source, false, 0) ||
+            CatRtcEngine.AcceptGrant(source, source, true, 0) ||
+            CatRtcEngine.AcceptGrant(source, target, true, 14) ||
+            CatRtcEngine.AcceptGrant(source, target with { RouteVersion = 12 }, false, 0) ||
+            CatRtcEngine.AcceptGrant(source, target with { Uid = "bob" }, true, 0))
+            throw new InvalidOperationException("Stale lease or unrelated migration accepted");
         var change = before with { RouteVersion = 13, Provider = "agora" };
         if (!CatRtcDualEngineRouter.Accepts(before, change, true) ||
             !CatRtcDualEngineRouter.Accepts(change, change, true) ||
@@ -310,6 +319,24 @@ public static class CatRtcNetSpecTests
             session.StereoSupported || session.AudioProfile != CatAudioProfile.MusicStereo || session.EncryptionSalt != room.encryption.salt ||
             session.EncryptionKey != room.encryption.key || session.WsUrl != room.catrtc_config.ws_url)
             throw new InvalidOperationException("Gateway token request or parsed room settings mismatch");
+
+        if (handler.Body.TryGetProperty("preferred_region", out _) || session.NodeId != null || session.Region != null)
+            throw new InvalidOperationException("Unexpected legacy gateway placement");
+        using var regional = new CatGatewayClient(new Uri("https://gateway.example.test/client"), http)
+            { PreferredRegion = "east", Carrier = new string('运', 16) };
+        handler.Response = new { code = 0, data = new { room.provider, room.route_version, room.uid, room.room_id, room.token,
+            catrtc_config = new { room.catrtc_config.ws_url, room.catrtc_config.audio_profile,
+                region = "west", node_id = "node-b" }, room.encryption } };
+        var located = await regional.FetchJoinConfigAsync(room.uid, room.room_id);
+        if (handler.Body.GetProperty("preferred_region").GetString() != "east" ||
+            handler.Body.TryGetProperty("carrier", out _) || located.Region != "west" || located.NodeId != "node-b")
+            throw new InvalidOperationException("Placement must respect the gateway decision.");
+        try
+        {
+            using var invalid = new CatGatewayClient(new Uri("https://gateway.example.test"), http) { Carrier = new string('运', 17) };
+            throw new InvalidOperationException("Carrier byte length exceeded.");
+        }
+        catch (ArgumentException) { }
 
         foreach (bool value in new[] { true, false })
         {
@@ -418,6 +445,41 @@ public static class CatRtcNetSpecTests
         if (handler.Body.GetProperty("event").GetString() != "leave" ||
             handler.Body.TryGetProperty("tx_bitrate_kbps", out _) || handler.Body.TryGetProperty("audio_level", out _))
             throw new InvalidOperationException("Leave contained stale metrics");
+        if (handler.Body.TryGetProperty("carrier", out _)) throw new InvalidOperationException("Carrier inferred.");
+        var call = new CallMeasurements();
+        call.Connected();
+        var join = call.Stamp(new CatMediaSample(CatRole.Audience, true));
+        if (join is not { SampleSeq: 1, JoinMs: >= 0, FirstAudioMs: null, ReconnectCount: 0 } ||
+            !Guid.TryParse(join.CallId, out _) || new CallMeasurements().Stamp(sample).CallId == join.CallId)
+            throw new InvalidOperationException("Invalid call identity or initial timing");
+        handler.Response = new { code = 0, data = new { rejoin_required = "true" } };
+        if (await regional.ReportAndCheckRouteAsync(located, "join", join, default) ||
+            handler.Body.GetProperty("sample_seq").GetInt64() != 1 ||
+            handler.Body.GetProperty("carrier").GetString() != regional.Carrier ||
+            handler.Body.TryGetProperty("first_audio_ms", out _) ||
+            handler.Body.TryGetProperty("node_id", out _) || handler.Body.TryGetProperty("region", out _))
+            throw new InvalidOperationException("Invalid telemetry join or malformed migration flag accepted.");
+        call.Decoded();
+        var stats = call.Stamp(sample with { EmittedSamples = 48000 });
+        handler.Response = new { code = 0, data = new { rejoin_required = true } };
+        if (!await regional.ReportAndCheckRouteAsync(located, "stats", stats, default) ||
+            handler.Body.GetProperty("sample_seq").GetInt64() != 2 ||
+            handler.Body.GetProperty("emitted_samples").GetInt64() != 48000 ||
+            handler.Body.GetProperty("first_audio_ms").GetInt64() < join.JoinMs ||
+            handler.Body.GetProperty("reconnect_count").GetInt32() != 0)
+            throw new InvalidOperationException("Stats timing or migration acknowledgement missing.");
+        call.Recovered();
+        call.Connected();
+        call.Decoded();
+        handler.Response = new { code = 0 };
+        if (await regional.ReportAndCheckRouteAsync(located, "leave", call.Stamp(stats), default) ||
+            handler.Body.GetProperty("sample_seq").GetInt64() != 3 ||
+            handler.Body.GetProperty("call_id").GetString() != join.CallId ||
+            handler.Body.GetProperty("join_ms").GetInt64() != join.JoinMs ||
+            handler.Body.GetProperty("first_audio_ms").GetInt64() != stats.FirstAudioMs ||
+            handler.Body.GetProperty("reconnect_count").GetInt32() != 1 ||
+            handler.Body.TryGetProperty("emitted_samples", out _) || handler.Body.TryGetProperty("audio_level", out _))
+            throw new InvalidOperationException("Leave metadata incorrectly reset or stale media retained.");
     }
 
     private static async Task VerifyRejectedJoinAsync()

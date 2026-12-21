@@ -97,90 +97,131 @@ public sealed partial class CatRtcEngine
         after.RouteVersion >= before.RouteVersion &&
         (before.EncryptionKey == null || !string.IsNullOrEmpty(after.EncryptionKey));
 
-    // Let LiveKit finish native retries before asking the gateway for a fresh grant.
-    private void Disconnected(Session s, DisconnectReason reason)
+    internal static bool AcceptGrant(CatRtcConfig before, CatRtcConfig after,
+        bool requireNewer, long minimumVersion) =>
+        Matches(before, after) && after.RouteVersion >= minimumVersion &&
+        (after.RouteVersion > before.RouteVersion || (!requireNewer &&
+            (before.NodeId == null || after.NodeId == before.NodeId)));
+
+    private void Disconnected(Session s, Room room, DisconnectReason reason)
     {
-        if (Interlocked.Exchange(ref s.Rejoining, 1) != 0) return;
+        if (Volatile.Read(ref s.Rejoining) != 0 || !ReferenceEquals(s.Room, room)) return;
         if (_gateway == null || !MayRejoin(reason) || Environment.TickCount64 < s.RetryAfter)
         {
             Fail(s, CatErrorCode.IceMediaFailed, $"room_disconnected_{reason}");
             return;
         }
         s.RetryAfter = Environment.TickCount64 + 30000;
+        Recover(s, room, s.Config.RouteVersion, requireNewer: false);
+    }
+
+    // A dead regional SFU can leave its native reconnect loop running. Both the
+    // route poll and a telemetry acknowledgement enter this one recovery gate.
+    private void Recover(Session s, Room expected, long version, bool requireNewer, long minimumVersion = 0)
+    {
+        if (_gateway == null || !Current(s) || !ReferenceEquals(expected, s.Room) ||
+            version != s.Config.RouteVersion || Interlocked.CompareExchange(ref s.Rejoining, 1, 0) != 0) return;
+        if (!Current(s) || !ReferenceEquals(expected, s.Room) || version != s.Config.RouteVersion)
+        {
+            Volatile.Write(ref s.Rejoining, 0);
+            return;
+        }
+        var previous = s.Config;
         long intent = Interlocked.Read(ref s.Intent);
         bool resume = s.Pump is { Active: true };
         s.Pump?.Block();
-        Notify(s, () => OnRecoveryStateChanged?.Invoke(CatRecoveryState.Reconnecting));
+        if (!s.NativeReconnect)
+            Notify(s, () => OnRecoveryStateChanged?.Invoke(CatRecoveryState.Reconnecting));
         _ = Task.Run(async () =>
         {
+            Room? next = null;
             try
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(s.Life.Token);
                 timeout.CancelAfter(TimeSpan.FromSeconds(30));
                 var ct = timeout.Token;
-                var previous = s.Config;
                 CatRtcConfig updated;
                 for (int attempt = 0; ; ++attempt)
                 {
+                    if (attempt > 0) await Task.Delay(250 << Math.Min(3, attempt - 1), ct).ConfigureAwait(false);
                     try
                     {
+                        // Read-only grant refresh. Never impersonate a business seat update.
                         updated = await _gateway.FetchJoinConfigAsync(previous.Uid, previous.RoomId, ct: ct)
                             .ConfigureAwait(false);
-                        break;
                     }
                     catch (HttpRequestException e) when (!e.StatusCode.HasValue || (int)e.StatusCode >= 500)
                     {
-                        await Task.Delay(250 << Math.Min(3, attempt), ct).ConfigureAwait(false);
+                        continue;
                     }
-                }
-                if (!Current(s)) return;
-                if (!Matches(previous, updated))
-                {
-                    if (updated.Provider == "agora" && updated.RouteVersion >= previous.RouteVersion)
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested) { continue; }
+                    if (!Current(s) || !ReferenceEquals(expected, s.Room) || version != s.Config.RouteVersion) return;
+                    if (updated.Provider == "agora" && updated.RouteVersion > previous.RouteVersion)
                         OnRoomRouteChanged?.Invoke(new CatRoomRoute(updated.RoomId, updated.Provider, updated.RouteVersion));
-                    throw new InvalidOperationException("Route changed.");
+                    if (!Matches(previous, updated)) throw new InvalidOperationException("Invalid route grant.");
+                    if (!AcceptGrant(previous, updated, requireNewer, minimumVersion)) continue;
+                    // Do not fall back to an older lease after a failed attempt.
+                    minimumVersion = updated.RouteVersion;
+                    if (_profile.HasValue) updated = updated with { AudioProfile = _profile.Value };
+                    next = new Room();
+                    try
+                    {
+                        await next.ConnectAsync(updated.WsUrl!, updated.Token, MakeOptions(updated), ct).ConfigureAwait(false);
+                    }
+                    catch (Exception) when (!ct.IsCancellationRequested)
+                    {
+                        next.Dispose();
+                        next = null;
+                        continue;
+                    }
+                    ct.ThrowIfCancellationRequested();
+                    if (!next.IsConnected || next.Name != updated.RoomId || next.LocalParticipant?.Identity != updated.Uid)
+                        throw new InvalidOperationException("Session identity mismatch.");
+                    break;
                 }
 
                 await _control.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
-                    if (!Current(s)) return;
-                    await StopAsync(s, false).ConfigureAwait(false);
+                    if (!Current(s) || !ReferenceEquals(expected, s.Room) || version != s.Config.RouteVersion) return;
+                    await StopInputAsync(s).ConfigureAwait(false);
                     ReleaseMic(s);
                     foreach (var receiver in s.Remote.Values) receiver.Dispose();
                     s.Remote.Clear();
                     Interlocked.Increment(ref s.Subscriptions);
                     s.Audio.Output.Reset();
-                    var old = s.Room;
-                    var room = new Room();
-                    s.Room = room;
-                    old.Dispose();
-                    if (_profile.HasValue) updated = updated with { AudioProfile = _profile.Value };
-                    await room.ConnectAsync(updated.WsUrl!, updated.Token, MakeOptions(updated), ct).ConfigureAwait(false);
-                    ct.ThrowIfCancellationRequested();
-                    if (!room.IsConnected || room.Name != updated.RoomId || room.LocalParticipant?.Identity != updated.Uid)
-                        throw new InvalidOperationException("Session identity mismatch.");
-                    if (!Allowed(room.LocalParticipant.Permissions))
+                    s.Room = next;
+                    next = null;
+                    expected.Dispose();
+                    if (!Allowed(s.Room.LocalParticipant?.Permissions))
                     {
                         s.Role = CatRole.Audience;
                         s.Music.Detach(true);
                     }
-                    // Select the new publisher layout from the fresh grant. The open WASAPI
-                    // render client keeps its own layout until its next device restart.
-                    s.Config = updated;
+                    lock (s.Expiry)
+                    {
+                        s.Config = updated;
+                        Schedule(s);
+                    }
                     s.Rtp = new();
-                    s.NativeReconnect = false;
+                    Interlocked.Exchange(ref s.NativeRetry, 0);
                     BindRoom(s);
-                    Schedule(s);
-                    if (!room.IsConnected) throw new InvalidOperationException("Disconnected while reconnecting.");
+                    if (!s.Room.IsConnected) throw new InvalidOperationException("Disconnected while reconnecting.");
+                    s.RetryAfter = 0;
+                    s.Call.Recovered();
                 }
                 finally { _control.Release(); }
-                Interlocked.Exchange(ref s.Rejoining, 0);
                 if (resume && Current(s) && s.Role == CatRole.Broadcaster && intent == Interlocked.Read(ref s.Intent))
                     await SetMutedAsync(s, false, intent).ConfigureAwait(false);
+                if (Current(s) && !s.Room.IsConnected) throw new InvalidOperationException("Room recovery interrupted.");
                 Notify(s, () => OnRecoveryStateChanged?.Invoke(CatRecoveryState.Reconnected));
             }
             catch (Exception) { if (Current(s)) Fail(s, CatErrorCode.IceMediaFailed, "room_recovery_failed"); }
+            finally
+            {
+                try { next?.Dispose(); } catch (Exception) { }
+                Volatile.Write(ref s.Rejoining, 0);
+            }
         });
     }
 }

@@ -53,8 +53,17 @@ jobs:
           $server = Get-ChildItem $dir -Filter '*.exe' -Recurse | Where-Object Name -Like 'livekit*' | Select-Object -First 1
           # Windows WebRTC binds to the runner NIC and may reject loopback ICE (WSAEADDRNOTAVAIL).
           # Keep HTTP signalling bound to loopback. Advertise only this runner's private media IP.
-          $ip = Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway } |
-            ForEach-Object { $_.IPv4Address.IPAddress } |
+          # Query .NET directly. On multi-NIC runners the NetTCPIP cmdlet can fail
+          # converting more than one adapter to a single CimInstance.
+          $v4 = [System.Net.Sockets.AddressFamily]::InterNetwork
+          $up = [System.Net.NetworkInformation.OperationalStatus]::Up
+          $ip = [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() |
+            Where-Object { $_.OperationalStatus -eq $up } |
+            ForEach-Object { $_.GetIPProperties() } |
+            Where-Object { $_.GatewayAddresses | Where-Object { $_.Address.AddressFamily -eq $v4 } } |
+            ForEach-Object { $_.UnicastAddresses } |
+            Where-Object { $_.Address.AddressFamily -eq $v4 } |
+            ForEach-Object { $_.Address.IPAddressToString } |
             Where-Object { $_ -match '^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)' } |
             Select-Object -First 1
           if (!$ip) { throw "No local private IPv4 candidate on runner" }
@@ -101,5 +110,5 @@ jobs:
           pkg="Keke.CatRTC.Net.${GITHUB_REF_NAME#v}.nupkg"
           test -s "$pkg"
           sha256sum "$pkg" | tee SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" "$pkg" SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag --title "CatRTC Windows $GITHUB_REF_NAME" --notes "Windows x64, .NET 8. WASAPI shared media, encrypted voice rooms, seat controls, per-user volume, mute, route versions and remote telemetry. Adaptive RTCP-driven audio bitrate control, per-track NetEq buffering, retransmission telemetry, local RNNoise suppression and multi-path echo cancellation with acoustic simulation and double-talk checks. Tests used injected PCM. See README for integration and hardware checks. Tested artifact from https://github.com/$GITHUB_REPOSITORY/actions/runs/$run_id"
+          gh release create "$GITHUB_REF_NAME" "$pkg" SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag --title "CatRTC Windows $GITHUB_REF_NAME" --notes "Windows x64, .NET 8. WASAPI shared media, encrypted voice rooms, seat controls, per-user volume, mute, route versions and remote telemetry. Adaptive RTCP-driven audio bitrate control, per-track NetEq buffering, retransmission telemetry, local RNNoise suppression and multi-path echo cancellation with acoustic simulation and double-talk checks. Call-level SDK timing, matched jitter buffer sample counts and trusted gateway route recovery. Tests used injected PCM. See README for integration and hardware checks. Tested artifact from https://github.com/$GITHUB_REPOSITORY/actions/runs/$run_id"
           dotnet nuget push "$pkg" --api-key "$GH_TOKEN" --source "https://nuget.pkg.github.com/$GITHUB_REPOSITORY_OWNER/index.json" --skip-duplicate

@@ -51,6 +51,10 @@ internal static class RoomSmoke
         Check(await a.Engine.JoinRoomAudioAsync(Config(room, a.Uid)).WaitAsync(ct) == 0, "First join");
         Check(await b.Engine.JoinRoomAudioAsync(Config(room, b.Uid)).WaitAsync(ct) == 0, "Second join");
         await VerifyAsync(a, b, null, null, ct);
+        var initial = a.Last!;
+        Check(Guid.TryParse(initial.CallId, out _) && Guid.TryParse(b.Last!.CallId, out _) &&
+            initial.CallId != b.Last.CallId && initial is { JoinMs: >= 0, FirstAudioMs: null, SampleSeq: >= 2, ReconnectCount: 0 },
+            "independent session IDs, connection timing, no premature first audio");
         Check(!a.Engine.SetMusicStereoEnabled(false), "cannot change channel layout in room");
         Check(a.Last is { RequestedChannels: 2, TxChannels: null, PlayoutChannels: null },
             "audience has no uplink or physical output endpoint");
@@ -64,6 +68,11 @@ internal static class RoomSmoke
         await b.TakeSeatAsync(ct);
         await VerifyAsync(a, b, true, true, ct);
         await MusicAsync(b, a, ct, listenerOn: true);
+        if (Environment.GetEnvironmentVariable("CATRTC_REQUIRE_ADAPTIVE") == "1")
+            await UntilAsync(() => a.Last is { EmittedSamples: > 0, ConcealedSamples: >= 0 }, ct);
+        var first = a.Last!;
+        Check(first.FirstAudioMs >= initial.JoinMs && first.CallId == initial.CallId &&
+            first.SampleSeq > initial.SampleSeq, "remote PCM arrival and monotonic call sequence");
         Check(!a.Engine.SetMuteRemoteAudioStream(a.Uid, true) && !a.Engine.SetRemoteUserVolume(b.Uid, 101),
             "Own UID or invalid volume");
         Check(a.Engine.SetRemoteUserVolume(b.Uid, 25) && a.Engine.SetMuteRemoteAudioStream(b.Uid, true),
@@ -76,7 +85,11 @@ internal static class RoomSmoke
         var live = (LiveKit.Rtc.Room)state.GetType().GetField("Room", BindingFlags.Instance |
             BindingFlags.NonPublic)!.GetValue(state)!;
         await live.SimulateScenarioAsync(LiveKit.Proto.SimulateScenarioKind.SimulateFullReconnect, ct);
-        await UntilAsync(() => a.Reconnected, ct);
+        await UntilAsync(() => a.Reconnected && a.Last is { ReconnectCount: 1 }, ct);
+        Check(a.Last!.CallId == first.CallId && a.Last.JoinMs == first.JoinMs &&
+            a.Last.FirstAudioMs == first.FirstAudioMs && a.Last.SampleSeq > first.SampleSeq,
+            "automatic recovery preserves call sequence and first audio");
+        Console.WriteLine("PASS call timing, emitted samples and call continuity on reconnect");
         await UntilAsync(() => a.Last?.RemoteAudio.SingleOrDefault() is
             { Muted: true, Volume: 25, AudioLevel: > 0, DecodedFrames: > 0, RenderedFrames: 0 }, ct);
         Check(a.Engine.SetMuteRemoteAudioStream(b.Uid, false), "Unmute one tracked user");

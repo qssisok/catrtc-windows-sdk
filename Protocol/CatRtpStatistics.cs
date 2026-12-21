@@ -15,7 +15,7 @@ internal sealed class CatRtpStatistics
         double? Delay = null, double? Target = null);
 
     private readonly record struct Delta(double? Kbps, double? LossPct, long? Concealed,
-        double? RetransmitKbps, long? Nacks, int? DelayMs, int? TargetMs);
+        double? RetransmitKbps, long? Nacks, int? DelayMs, int? TargetMs, long? EmittedSamples);
 
     private sealed class Window
     {
@@ -37,7 +37,10 @@ internal sealed class CatRtpStatistics
             long concealed = 0;
             int known = 0, haveNacks = 0, haveRetransmissions = 0, haveDelay = 0, haveTarget = 0;
             long nacks = 0;
-            double retransmissions = 0, delay = 0, target = 0, emitted = 0;
+            double retransmissions = 0, delay = 0, target = 0;
+            long emitted = 0;
+            int haveEmitted = 0;
+            bool sameSet = current.Count == _previous.Count;
             if (receiver)
             {
                 foreach (var key in _floors.Keys.Where(k => !current.ContainsKey(k)).ToArray())
@@ -64,9 +67,11 @@ internal sealed class CatRtpStatistics
                     nacks += reports.Value;
                     ++haveNacks;
                 }
-                if (now.Emitted is ulong samples && old.Emitted is ulong first && samples >= first)
+                if (now.Emitted is ulong samples && old.Emitted is ulong first && samples >= first &&
+                    samples - first <= (ulong)(long.MaxValue - emitted))
                 {
-                    emitted += samples - first;
+                    emitted += (long)(samples - first);
+                    ++haveEmitted;
                     if (now.Delay >= old.Delay)
                     {
                         if (samples > first) delay += now.Delay!.Value - old.Delay!.Value;
@@ -109,7 +114,8 @@ internal sealed class CatRtpStatistics
                 Complete(haveRetransmissions) ? retransmissions : null,
                 Complete(haveNacks) ? nacks : null,
                 Complete(haveDelay) && emitted > 0 ? AverageMs(delay, emitted) : null,
-                Complete(haveTarget) && emitted > 0 ? AverageMs(target, emitted) : null);
+                Complete(haveTarget) && emitted > 0 ? AverageMs(target, emitted) : null,
+                sameSet && Complete(haveEmitted) && Complete(known) ? emitted : null);
         }
     }
 
@@ -252,6 +258,7 @@ internal sealed class CatRtpStatistics
             RxNackCount = allReceived ? download.Nacks : null,
             JitterBufferMs = allReceived ? download.DelayMs : null,
             JitterTargetMs = allReceived ? download.TargetMs : null,
+            EmittedSamples = allReceived ? download.EmittedSamples : null,
             ConcealedSamples = allReceived ? download.Concealed : null,
             RttMs = iceRtt ?? feedbackRtt, JitterMs = jitter ?? feedbackJitter
         };

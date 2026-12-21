@@ -47,13 +47,15 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
     internal CatRtcEngine(CatGatewayClient? gateway, Func<Action<Exception>, IRoomAudio> devices)
         => (_gateway, _devices) = (gateway, devices);
 
-    private sealed class Session(CatRtcConfig config, Room room, bool preferStereo)
+    private sealed class Session(CatRtcConfig config, Room room, bool preferStereo, CallMeasurements call)
     {
         internal volatile CatRtcConfig Config = config;
         internal volatile Room Room = room;
         internal int RepairingDevice, Rejoining;
         internal long RetryAfter;
-        internal volatile bool NativeReconnect;
+        internal readonly CallMeasurements Call = call;
+        internal int NativeRetry;
+        internal bool NativeReconnect => Volatile.Read(ref NativeRetry) != 0;
         internal readonly CancellationTokenSource Life = new();
         internal readonly CatTokenExpiryMonitor Expiry = new();
         internal CatRtpStatistics Rtp = new();
@@ -106,12 +108,13 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
             if (_disposed || _session != null) return CatErrorCode.EngineUninitialized;
             if (_profile.HasValue) cfg = cfg with { AudioProfile = _profile.Value };
             var opts = MakeOptions(cfg);
+            var call = new CallMeasurements();
             foreach (var url in new[] { cfg.WsUrl, cfg.BackupWsUrl }.Distinct())
             {
                 if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
                     uri.Scheme is not ("ws" or "wss") || uri.UserInfo.Length != 0) continue;
                 if (_disposed || generation != Interlocked.Read(ref _leaves)) break;
-                var s = new Session(cfg, new Room(), _preferStereo);
+                var s = new Session(cfg, new Room(), _preferStereo, call);
                 _session = s;
                 try
                 {
@@ -123,6 +126,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                     await s.Room.ConnectAsync(url!, cfg.Token, opts, timeout.Token).ConfigureAwait(false);
                     if (!s.Room.IsConnected || s.Room.Name != cfg.RoomId || s.Room.LocalParticipant?.Identity != cfg.Uid)
                         throw new InvalidOperationException("Room identity mismatch");
+                    call.Connected();
                     error = CatErrorCode.AudioDeviceBusy;
                     s.Audio.Output.Configure(s.Channels.Output, s.Music, () => s.Audio.Route == "headphones",
                         () => s.Pump is { Active: true });
@@ -186,7 +190,9 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                         }
                         Interlocked.Increment(ref s.Subscriptions);
                         s.Remote[p.Sid] = new RoomReceiver(track, p, peer.Identity, s.Audio,
-                            _ => { if (Active() && !s.NativeReconnect) Fail(s, CatErrorCode.IceMediaFailed, "remote_audio_failed"); });
+                            _ => { if (Active() && !s.NativeReconnect && Volatile.Read(ref s.Rejoining) == 0)
+                                Fail(s, CatErrorCode.IceMediaFailed, "remote_audio_failed"); },
+                            () => { if (Active()) s.Call.Decoded(); });
                     }
                 }
                 foreach (var sid in s.Remote.Keys.Except(live).ToArray())
@@ -227,7 +233,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
         };
         room.LocalTrackUnpublished += (_, e) =>
         {
-            if (Active() && !s.NativeReconnect && s.Pump != null && ReferenceEquals(s.Published, e.Publication)) Revoke(s, true);
+            if (Active() && !s.NativeReconnect && Volatile.Read(ref s.Rejoining) == 0 && s.Pump != null && ReferenceEquals(s.Published, e.Publication)) Revoke(s, true);
         };
         room.ParticipantPermissionsChanged += (_, e) =>
         {
@@ -235,18 +241,19 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
         };
         room.Disconnected += (_, reason) =>
         {
-            if (Active()) Disconnected(s, reason);
+            if (Active()) Disconnected(s, room, reason);
         };
         room.Reconnecting += (_, _) =>
         {
             if (!Active()) return;
-            s.NativeReconnect = true;
+            if (Volatile.Read(ref s.Rejoining) != 0 || Interlocked.Exchange(ref s.NativeRetry, 1) != 0) return;
             Notify(s, () => OnRecoveryStateChanged?.Invoke(CatRecoveryState.Reconnecting));
         };
         room.Reconnected += (_, _) =>
         {
             if (!Active()) return;
-            s.NativeReconnect = false;
+            if (Interlocked.Exchange(ref s.NativeRetry, 0) == 0 || Volatile.Read(ref s.Rejoining) != 0) return;
+            s.Call.Recovered();
             if (s.Pump != null && (!Allowed(room.LocalParticipant?.Permissions) || !s.Sending))
                 Revoke(s, true);
             Sync();
@@ -335,6 +342,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
     private async Task<bool> SetMutedAsync(Session? s, bool muted, long? recoveryIntent = null)
     {
         if (s == null || !Current(s)) return false;
+        if (!muted && !recoveryIntent.HasValue && Volatile.Read(ref s.Rejoining) != 0) return false;
         // Restoration must never supersede a newer explicit mute or seat release.
         var ticket = recoveryIntent ?? Interlocked.Increment(ref s.Intent);
         if (muted) s.Pump?.Block();
@@ -350,7 +358,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                 await StopAsync(s, false).ConfigureAwait(false);
                 return true;
             }
-            if (!Valid()) return false;
+            if (!Valid() || (!recoveryIntent.HasValue && Volatile.Read(ref s.Rejoining) != 0)) return false;
             var local = s.Room.LocalParticipant!;
             for (int i = 0; i < 40 && Valid() && !Allowed(local.Permissions); i++)
                 await Task.Delay(75, s.Life.Token).ConfigureAwait(false);
@@ -490,14 +498,21 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
         }
     }
 
-    private async Task SendAsync(Session s, string kind, CatMediaSample? sample, CancellationToken ct)
+    private async Task SendAsync(Session s, string kind, CatMediaSample? sample, CancellationToken ct,
+        Room? sampledRoom = null)
     {
         if (_gateway == null) return;
         try
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
             deadline.CancelAfter(3000);
-            await _gateway.ReportTelemetryAsync(s.Config, kind, sample, deadline.Token).ConfigureAwait(false);
+            var cfg = s.Config;
+            var room = s.Room;
+            if (sampledRoom != null && (!ReferenceEquals(sampledRoom, room) || Volatile.Read(ref s.Rejoining) != 0)) return;
+            bool migrate = await _gateway.ReportAndCheckRouteAsync(cfg, kind, sample, deadline.Token).ConfigureAwait(false);
+            if (migrate && !ct.IsCancellationRequested && ReferenceEquals(room, s.Room) && Current(s) &&
+                cfg.RouteVersion == s.Config.RouteVersion)
+                Recover(s, room, cfg.RouteVersion, requireNewer: true);
         }
         catch (Exception) when (ct.IsCancellationRequested) { }
         catch (Exception) { Notify(s, () => OnTelemetryError?.Invoke(kind)); }
@@ -507,18 +522,29 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
     {
         var ct = s.Life.Token;
         long lastVersion = s.Config.RouteVersion;
-        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(10));
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(2));
+        int ticks = 0;
         while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
         {
             if (!Current(s)) return;
-            if (OnRoomRouteChanged == null) continue;
+            if (Volatile.Read(ref s.Rejoining) != 0) continue;
+            // While native ICE is retrying there may be no stats acknowledgements.
+            // Query the trusted gateway for a newer lease, never infer it from packet loss.
+            if (!s.NativeReconnect && (++ticks % 5 != 0 || OnRoomRouteChanged == null)) continue;
             try
             {
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 deadline.CancelAfter(TimeSpan.FromSeconds(4));
                 var cfg = s.Config;
+                var watched = s.Room;
                 var route = await _gateway!.FetchRouteAsync(cfg.Uid, cfg.RoomId, deadline.Token).ConfigureAwait(false);
-                if (route.RouteVersion <= Math.Max(lastVersion, s.Config.RouteVersion)) continue;
+                if (!Current(s) || !ReferenceEquals(watched, s.Room) ||
+                    route.RouteVersion <= Math.Max(lastVersion, s.Config.RouteVersion)) continue;
+                if (route.Provider == "catrtc" && (s.NativeReconnect || cfg.NodeId != null))
+                {
+                    Recover(s, watched, cfg.RouteVersion, requireNewer: true, route.RouteVersion);
+                    continue;
+                }
                 lastVersion = route.RouteVersion;
                 Notify(s, () =>
                 {
@@ -535,15 +561,17 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
     {
         var ct = s.Life.Token;
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
-        await SendAsync(s, "join", new CatMediaSample(CatRole.Audience, true, AudioMode: s.Audio.Mode,
+        await SendAsync(s, "join", s.Call.Stamp(new CatMediaSample(CatRole.Audience, true, AudioMode: s.Audio.Mode,
             Route: s.Audio.Route, SampleRateHz: s.Audio.SampleRateHz)
         {
             RequestedChannels = s.Channels.Requested,
             ChannelFallback = s.Channels.Fallback
-        }, ct).ConfigureAwait(false);
+        }), ct).ConfigureAwait(false);
         while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
         {
             CatMediaSample sample;
+            Room sampledRoom;
+            CatRtpStatistics rtp;
             RemoteAudioTrack[] remote;
             LocalAudioTrack? published;
             RoomUplink? uplink;
@@ -554,7 +582,10 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
             try
             {
                 if (s != _session || !s.Ready) return;
-                if (s.Room.ConnectionState != LiveKit.Proto.ConnectionState.ConnConnected) continue;
+                if (Volatile.Read(ref s.Rejoining) != 0 ||
+                    s.Room.ConnectionState != LiveKit.Proto.ConnectionState.ConnConnected) continue;
+                sampledRoom = s.Room;
+                rtp = s.Rtp;
                 subscriptions = Interlocked.Read(ref s.Subscriptions);
                 intent = Interlocked.Read(ref s.Intent);
                 published = s.Sending ? s.Mic : null;
@@ -596,15 +627,17 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
             }
             finally { _control.Release(); }
 
-            try { sample = await s.Rtp.SampleAsync(sample, published, remote, ct).ConfigureAwait(false); }
+            try { sample = await rtp.SampleAsync(sample, published, remote, ct).ConfigureAwait(false); }
             catch (Exception) when (!ct.IsCancellationRequested) { Notify(s, () => OnTelemetryError?.Invoke("stats_unavailable")); }
-            if (s != _session || !s.Ready || intent != Interlocked.Read(ref s.Intent) ||
+            if (!ReferenceEquals(sampledRoom, s.Room) || Volatile.Read(ref s.Rejoining) != 0 ||
+                s != _session || !s.Ready || intent != Interlocked.Read(ref s.Intent) ||
                 s.Role != sample.Role || s.VoiceMuted != sample.Muted ||
                 s.Room.ConnectionState != LiveKit.Proto.ConnectionState.ConnConnected ||
                 subscriptions != Interlocked.Read(ref s.Subscriptions)) continue;
             if (uplink != null && ReferenceEquals(s.Uplink, uplink) && publicationSid != null &&
                 s.Published?.Sid == publicationSid && s.Sending)
                 sample = uplink.Apply(sample, publicationSid);
+            sample = s.Call.Stamp(sample);
             Notify(s, () =>
             {
                 var speakers = new List<(string Uid, int Volume)>();
@@ -617,7 +650,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                 OnActiveSpeakersVolume?.Invoke(speakers);
                 OnMediaSample?.Invoke(sample);
             });
-            await SendAsync(s, "stats", sample, ct).ConfigureAwait(false);
+            await SendAsync(s, "stats", sample, ct, sampledRoom).ConfigureAwait(false);
         }
     }
 
@@ -654,7 +687,8 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
             Cleanup(() => ReleaseMic(s));
             Cleanup(s.Room.Dispose);
             if (s == _session) _session = null;
-            if (leave) await SendAsync(s, "leave", null, CancellationToken.None).ConfigureAwait(false);
+            if (leave) await SendAsync(s, "leave", s.Call.Stamp(new CatMediaSample(s.Role, true)),
+                CancellationToken.None).ConfigureAwait(false);
             if (failed) System.Diagnostics.Trace.TraceWarning("CatRTC: incomplete session cleanup.");
         }
     }

@@ -79,6 +79,7 @@ internal static class AdaptiveTests
                     Rtc = new() { Id = "rx" + i, Timestamp = tick * 1000000L },
                     Stream = new() { Kind = "audio", Ssrc = (uint)i + source },
                     Inbound = new() {
+                        ConcealedSamples = (ulong)(count * 2),
                         NackCount = (uint)(count * (i + 1)),
                         JitterBufferDelay = count * (i == 0 ? 2.0 : 18.0),
                         JitterBufferTargetDelay = count * (i == 0 ? 3.0 : 21.0),
@@ -97,12 +98,12 @@ internal static class AdaptiveTests
             });
         }
         static bool Unknown(CatMediaSample s) => s is
-            { RxNackCount: null, TxRetransmitKbps: null, JitterBufferMs: null, JitterTargetMs: null };
+            { RxNackCount: null, EmittedSamples: null, TxRetransmitKbps: null, JitterBufferMs: null, JitterTargetMs: null };
         Require(Unknown(Read(1, 41, 1)), "first sample is a baseline");
-        Require(Read(2, 41, 2) is { RxNackCount: 3, TxRetransmitKbps: 12,
+        Require(Read(2, 41, 2) is { RxNackCount: 3, TxRetransmitKbps: 12, EmittedSamples: 400, ConcealedSamples: 4,
             JitterBufferMs: 50, JitterTargetMs: 60 }, "weighted delay and payload deltas");
         Require(Unknown(Read(3, 51, 3)) && Unknown(Read(4, 51, 1)), "replaced source and counter reset");
-        Require(Read(5, 51, 1) is { RxNackCount: 0, TxRetransmitKbps: 0,
+        Require(Read(5, 51, 1) is { RxNackCount: 0, TxRetransmitKbps: 0, EmittedSamples: 0, ConcealedSamples: 0,
             JitterBufferMs: null, JitterTargetMs: null }, "measured zero vs no emitted samples");
         Require(Unknown(Read(6, 51, 2, false)) && Unknown(Read(7, 51, 3)), "runtime missing metrics");
         Console.WriteLine("PASS measured delay, target, receiver NACK and uplink retransmission counters");

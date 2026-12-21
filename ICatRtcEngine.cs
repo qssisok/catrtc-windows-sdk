@@ -52,6 +52,8 @@ public sealed record CatRtcConfig(
     public long RouteVersion { get; init; }
     /// <summary>True only when this session's SFU explicitly supports stereo microphone publications.</summary>
     public bool StereoSupported { get; init; }
+    public string? Region { get; init; }
+    public string? NodeId { get; init; }
 }
 
 public interface ICatRtcEngine : IAsyncDisposable
