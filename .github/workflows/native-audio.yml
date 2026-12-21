@@ -1,0 +1,47 @@
+name: Windows SDK native audio
+on:
+  push:
+    branches: ['test/native-*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: win-x64
+          - os: macos-latest
+            platform: mac-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: livekit/rust-sdks
+          ref: c0de3bc4c1c129b1e5a420f80bbffa0b4595396c
+          path: rust-sdk
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: arduino/setup-protoc@a8b67ba40b37d35169e222f3bb352603327985b6
+        with:
+          version: "25.2"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Select pinned Rust
+        run: rustup toolchain install 1.97.1 --profile minimal
+      - name: Build and verify LiveKit with RTP audio control
+        run: python NativeAudio/build.py rust-sdk native-out ${{ matrix.platform }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.platform }}
+          path: native-out/
+          if-no-files-found: error
+          retention-days: 90
