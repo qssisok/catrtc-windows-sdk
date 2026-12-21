@@ -41,6 +41,23 @@ def main(sdk, output, platform):
         text = path.read_text(encoding='utf8')
         if 'catrtc_audio_bitrate' not in text:
             path.write_text(text + '\n' + (BASE / source).read_text(encoding='utf8'), encoding='utf8')
+    helper = BASE / 'opus_feedback.rs'
+    tests = output.parent / ('feedback.exe' if platform == 'win-x64' else 'feedback')
+    run('rustc', '--edition=2021', '--test', str(helper), '-o', str(tests))
+    run(str(tests))
+    transport = Path('livekit/src/rtc_engine/peer_transport.rs')
+    text = transport.read_text(encoding='utf8')
+    if 'fn catrtc_offer_opus_nack(' not in text:
+        marker = 'let stereo_munged = Self::munge_stereo_for_audio(&sdp);'
+        initial = 'inner.pending_initial_offer = Some(offer.clone());'
+        if text.count(marker) != 1 or text.count(initial) != 1:
+            raise ValueError('Unrecognized upstream offer path')
+        text = text.replace(marker, 'let stereo_munged = catrtc_offer_opus_nack(&Self::munge_stereo_for_audio(&sdp));')
+        text = text.replace(initial, """let offer = SessionDescription::parse(
+            &catrtc_offer_opus_nack(&offer.to_string()), offer.sdp_type()
+        ).unwrap_or(offer);
+        inner.pending_initial_offer = Some(offer.clone());""")
+        transport.write_text(text + '\n' + helper.read_text(encoding='utf8'), encoding='utf8')
     name = 'webrtc-' + platform + '-release.zip'
     url = 'https://github.com/livekit/rust-sdks/releases/download/' + WEBRTC + '/' + name
     archive = sdk.parent / name
@@ -59,7 +76,7 @@ def main(sdk, output, platform):
         'cdylib', '--release', '--target', target)
     result = output / library.replace('livekit_ffi', 'catrtc_livekit_ffi')
     shutil.copyfile(Path('target', target, 'release', library), result)
-    notices = ['LiveKit Rust SDK / LiveKit FFI 0.14.0. CatRTC modified local_audio_track.rs and room_apis/server/mod.rs.',
+    notices = ['LiveKit Rust SDK / LiveKit FFI 0.14.0. CatRTC modified local_audio_track.rs, room_apis/server/mod.rs and peer_transport.rs.',
                'Changes and build files are in NativeAudio/ of the CatRTC Windows SDK.']
     for license_file in ['LICENSE', 'livekit-ffi/WEBRTC_LICENSE.md', 'yuv-sys/libyuv/LICENSE']:
         notices.append(Path(license_file).read_text(encoding='utf8'))
@@ -67,7 +84,7 @@ def main(sdk, output, platform):
     manifest = dict(upstream=UPSTREAM, webrtc_url=url, webrtc_sha256=digest,
                     rust=subprocess.check_output(['rustc', '-V'],text=True).strip(),
                     lock_sha256=sha(Path('Cargo.lock')), target=target,
-                    source={p:sha(BASE/p) for p in ['build.py','sender.rs','bridge.rs']},
+                    source={p:sha(BASE/p) for p in ['build.py','sender.rs','bridge.rs','opus_feedback.rs']},
                     files={p.name:sha(p) for p in [result, output/'THIRD-PARTY-NOTICES.txt']})
     (output / 'build.json').write_text(json.dumps(manifest, indent=2), encoding='utf8')
     print(json.dumps(manifest))
