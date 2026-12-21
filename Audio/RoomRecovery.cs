@@ -11,7 +11,10 @@ public sealed partial class CatRtcEngine
 {
     private static RoomOptions MakeOptions(CatRtcConfig cfg)
     {
-        var opts = new RoomOptions { AutoSubscribe = true, SinglePeerConnection = false,
+        // In single-PC mode the native client offers stereo reception during renegotiation.
+        // Dual-PC answers in LiveKit.Rtc.Dotnet 0.1.8 can downmix a stereo Opus stream to mono.
+        var opts = new RoomOptions { AutoSubscribe = true,
+            SinglePeerConnection = cfg.AudioProfile != CatAudioProfile.VoiceChat,
             ConnectTimeout = TimeSpan.FromSeconds(15) };
         if (cfg.EncryptionKey != null)
             opts.E2EE = new E2EEOptions { KeyProviderOptions = new KeyProviderOptions {

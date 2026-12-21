@@ -52,9 +52,11 @@ internal static class RoomSmoke
         Check(a.Engine.PlayBackgroundMusic("no-song") == CatErrorCode.PublishUnauthorized,
             "audience cannot start music");
         await a.TakeSeatAsync(ct);
+        await VerifyAsync(a, b, true, null, ct);
+        await MusicAsync(a, b, ct, listenerOn: null);
         await b.TakeSeatAsync(ct);
         await VerifyAsync(a, b, true, true, ct);
-        await MusicAsync(a, b, ct);
+        await MusicAsync(b, a, ct, listenerOn: true);
         Check(!a.Engine.SetMuteRemoteAudioStream(a.Uid, true) && !a.Engine.SetRemoteUserVolume(b.Uid, 101),
             "Own UID or invalid volume");
         Check(a.Engine.SetRemoteUserVolume(b.Uid, 25) && a.Engine.SetMuteRemoteAudioStream(b.Uid, true),
@@ -116,7 +118,7 @@ internal static class RoomSmoke
         Console.WriteLine("PASS encrypted room, RTP, two distinct decoded tones, mute, seat, leave (test devices)");
     }
 
-    private static async Task MusicAsync(Peer a, Peer b, CancellationToken ct)
+    private static async Task MusicAsync(Peer a, Peer b, CancellationToken ct, bool? listenerOn)
     {
         string path = MusicTests.TestSong();
         try
@@ -125,15 +127,17 @@ internal static class RoomSmoke
             Check(a.Engine.SetVoiceEffect(CatVoiceEffect.Deep) && a.Engine.SetReverb(CatReverb.Room), "presets");
             a.Engine.AdjustAudioMixingPlayoutVolume(0);
             a.Engine.AdjustAudioMixingPublishVolume(80);
+            long received = b.Device.SongBlocks, separated = b.Device.StereoBlocks;
             Check(a.Engine.PlayBackgroundMusic(path, -1) == 0, "start music");
             Check(a.Engine.SetMuteLocalMicIgnoreMusic(true) == 0, "voice mute");
             await UntilAsync(() => a.Last is { BgmPlaying: true, BgmPublishing: true, TxChannels: 2, Muted: true,
                 VoiceEffect: "deep", Reverb: "room", TxKbps: > 0, AudioLevel: null }, ct);
             await Task.Delay(1500, ct);
-            Console.WriteLine($"remote song blocks={b.Device.SongBlocks}, separated L/R blocks={b.Device.StereoBlocks}, " +
+            Console.WriteLine($"{a.Uid} to {b.Uid} remote song blocks={b.Device.SongBlocks - received}, " +
+                $"separated L/R blocks={b.Device.StereoBlocks - separated}, " +
                 $"last L/R separation={b.Device.SeparationDb:F1}dB");
-            Check(b.Device.SongBlocks >= 30, "song received while microphone muted");
-            if (b.Device.StereoBlocks < 30)
+            Check(b.Device.SongBlocks - received >= 30, "song received while microphone muted");
+            if (b.Device.StereoBlocks - separated < 30)
             {
                 Console.WriteLine("CHANNEL CHECK: stereo input decoded as a downmix. Check SFU and Opus negotiation.");
                 Check(Environment.GetEnvironmentVariable("CATRTC_REQUIRE_STEREO") != "1",
@@ -155,7 +159,7 @@ internal static class RoomSmoke
             await UntilAsync(() => a.Last is { BgmState: "stopped", Muted: true, TxChannels: null }, ct);
             Check(a.Engine.SetVoiceEffect(CatVoiceEffect.Original) && a.Engine.SetReverb(CatReverb.Off), "reset");
             await a.TakeSeatAsync(ct);
-            await VerifyAsync(a, b, true, true, ct);
+            await VerifyAsync(a, b, true, listenerOn, ct);
             Console.WriteLine("PASS room accompaniment, mute, pause, seek, resume, gain and seat release");
         }
         finally { System.IO.File.Delete(path); }

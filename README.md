@@ -120,7 +120,7 @@ bool listening = rtc.EnableInEarMonitoring(true);
 - `PauseAudioMixing()` 暂停，`SetAudioMixingPositionMs(30000)` 跳到第 30 秒，`GetAudioMixingPositionMs()` 获取本轮进度，`ResumeAudioMixing()` 恢复，`StopAudioMixing()` 停止。本地与推流音量独立，范围 0 至 100，默认各 80。已在播放设备或网络队列中的少量样本可能延迟消失。
 - `SetMuteLocalMicIgnoreMusic(true)` 只关人声并清除混响尾音，伴奏继续推送，采集设备仍打开。传 false 恢复人声。若需停止采集和所有上行，等待 `SetMicrophoneMutedAsync(true)`，本地伴奏继续播放。取消授权或下麦后，伴奏和耳返都停止。
 - 人声先做回声处理，再经变声和混响，最后混入伴奏。用 `CatVoiceEffect.Original` 恢复原声，另有 `Bright` 和 `Deep`。混响有 `CatReverb.Off`、`Room`、`Hall`。耳返仅在开麦且 Windows 明确识别耳机时可用，默认关闭，音量范围 0 至 100。返回 false 时请检查设备。仅关闭耳返请传 `EnableInEarMonitoring(false)`。
-- `VoiceChat` 使用单声道。`MusicStereo` 与 `StudioDirect` 的音乐轨名为 `catrtc-music-stereo`，使用 48 kHz 双声道 PCM，单声道麦克风保持居中。实际左右分离还取决于 SFU 和对端的 Opus 协商。标准 LiveKit 部署可能收到单声道下混。验收时分别向左右声道送入 700 Hz 和 1900 Hz，并在接收端测量分离度。在已启动本地兼容 SFU 的环境中设置 `CATRTC_REQUIRE_STEREO=1` 运行 `SelfChecks --room-smoke`，远端分离不足会令检查失败。
+- `VoiceChat` 使用单声道。`MusicStereo` 与 `StudioDirect` 的音乐轨名为 `catrtc-music-stereo`，使用 48 kHz 双声道 PCM，单声道麦克风保持居中。音乐档在同一个 PeerConnection 上收发，实际左右分离还取决于 SFU 和对端的 Opus 协商。标准 LiveKit 部署可能收到单声道下混。验收时分别向左右声道送入 700 Hz 和 1900 Hz，并在接收端测量分离度。在已启动本地兼容 SFU 的环境中设置 `CATRTC_REQUIRE_STEREO=1` 运行 `SelfChecks --room-smoke`，远端分离不足会令检查失败。
 - `OnMediaSample` 增加 `BgmState`、`BgmPositionMs`、`BgmLocalVolume`、`BgmPublishVolume`、`BgmPublishing`、`VoiceEffect`、`Reverb`、`EarMonitoring` 和 `TxChannels`。仅关人声时 `Muted` 为 true，人声采集与音量为空，此时仍可能有上行码率。`BgmPublishing` 指本周期实际进入发布轨的非零增益伴奏帧，`TxChannels` 统计本周期送编码器的实际 PCM 声道数。两者均不能证明对端收到的声道数或听感。
 
 ## 水晶球与本地诊断
