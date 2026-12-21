@@ -132,7 +132,7 @@ internal static class RoomSmoke
             Check(a.Engine.SetVoiceEffect(CatVoiceEffect.Deep) && a.Engine.SetReverb(CatReverb.Room), "presets");
             a.Engine.AdjustAudioMixingPlayoutVolume(0);
             a.Engine.AdjustAudioMixingPublishVolume(80);
-            long received = b.Device.SongBlocks, separated = b.Device.StereoBlocks;
+            var before = b.Device.SongSnapshot();
             Check(a.Engine.PlayBackgroundMusic(path, -1) == 0, "start music");
             Check(a.Engine.SetMuteLocalMicIgnoreMusic(true) == 0, "voice mute");
             await UntilAsync(() => a.Last is { BgmPlaying: true, BgmPublishing: true, Muted: true,
@@ -142,18 +142,20 @@ internal static class RoomSmoke
             await UntilAsync(() => b.Last?.RemoteAudio.SingleOrDefault() is
                 { RxChannels: 2, DecodedFrames: > 0, RenderedFrames: > 0 }, ct);
             await Task.Delay(1500, ct);
-            Console.WriteLine($"{a.Uid} to {b.Uid} remote song blocks={b.Device.SongBlocks - received}, " +
-                $"separated L/R blocks={b.Device.StereoBlocks - separated}, " +
-                $"last L/R separation={b.Device.SeparationDb:F1}dB");
-            Check(b.Device.SongBlocks - received >= 30, "song received while microphone muted");
+            var after = b.Device.SongSnapshot();
+            long received = after.Total - before.Total, separated = after.Separated - before.Separated;
+            Console.WriteLine($"{a.Uid} to {b.Uid} remote song blocks={received}, " +
+                $"separated L/R blocks={separated}, last L/R separation={after.SeparationDb:F1}dB");
+            Check(received >= 30, "song received while microphone muted");
+            Check(separated >= 0 && separated <= received, "inconsistent stereo counters");
             if (StereoSfu)
             {
-                Check(b.Device.StereoBlocks - separated >= 30, "song channel isolation over encrypted room");
+                Check(separated >= 30, "song channel isolation over encrypted room");
                 Console.WriteLine("PASS encrypted stereo channel isolation");
             }
             else
             {
-                Check(b.Device.StereoBlocks == separated, "legacy gateway must use mono");
+                Check(separated == 0, "legacy gateway must use mono");
                 Console.WriteLine("PASS server fallback to mono, both frequencies present, decoded callback has 2 channels");
             }
             a.Engine.PauseAudioMixing();
@@ -276,9 +278,13 @@ internal static class RoomSmoke
         private Action<short[]>? _send;
         private Task? _pump;
         private long _recognized, _song, _stereo;
-        public double SeparationDb { get; private set; }
-        public long SongBlocks => Interlocked.Read(ref _song);
-        public long StereoBlocks => Interlocked.Read(ref _stereo);
+        private readonly object _songGate = new();
+        private double _separationDb;
+        public long SongBlocks => SongSnapshot().Total;
+        public (long Total, long Separated, double SeparationDb) SongSnapshot()
+        {
+            lock (_songGate) return (_song, _stereo, _separationDb);
+        }
         private int _level = -1;
         private int _disposed;
         public long Recognized => Interlocked.Read(ref _recognized);
@@ -389,12 +395,14 @@ internal static class RoomSmoke
                 double ll = Amplitude(pcm, 700, 0), rr = Amplitude(pcm, 1900, 1);
                 if (ll > 500 && rr > 500)
                 {
-                    Interlocked.Increment(ref _song);
                     double ratio = Math.Min(ll / Math.Max(1, Amplitude(pcm, 700, 1)),
                         rr / Math.Max(1, Amplitude(pcm, 1900, 0)));
-                    SeparationDb = 20 * Math.Log10(ratio);
-                    if (ratio > 3)
-                        Interlocked.Increment(ref _stereo);
+                    lock (_songGate)
+                    {
+                        ++_song;
+                        _separationDb = 20 * Math.Log10(ratio);
+                        if (ratio > 3) ++_stereo;
+                    }
                 }
             }
             double re = 0, im = 0, energy = 0;
