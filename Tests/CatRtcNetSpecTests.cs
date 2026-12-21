@@ -355,6 +355,7 @@ public static class CatRtcNetSpecTests
             VoiceEffect = "deep", Reverb = "hall", EarMonitoring = false, TxChannels = 2,
             RequestedChannels = 2, PlayoutChannels = 1,
             TxTargetKbps = 96, NetworkState = "strained", NsEnabled = true, ConcealedSamples = 480,
+            NeuralNsEnabled = true, JitterBufferMs = 38, JitterTargetMs = 40, RxNackCount = 3, TxRetransmitKbps = 4.5,
             RemoteAudio = new[] { new CatRemoteAudioSample("bob", 48000, 42, true, 75, 0, null) { RxChannels = 2 } }
         };
         await business.ReportTelemetryAsync(session, "stats", sample);
@@ -367,6 +368,9 @@ public static class CatRtcNetSpecTests
             throw new InvalidOperationException("Music telemetry wire mismatch");
         if (body.GetProperty("tx_target_kbps").GetInt32() != 96 ||
             body.GetProperty("network_state").GetString() != "strained" ||
+            !body.GetProperty("neural_ns_enabled").GetBoolean() || body.GetProperty("rx_nack_count").GetInt64() != 3 ||
+            body.GetProperty("jitter_target_ms").GetInt32() != 40 || body.GetProperty("jitter_buffer_ms").GetInt32() != 38 ||
+            body.GetProperty("tx_retransmit_kbps").GetDouble() != 4.5 ||
             !body.GetProperty("ns_enabled").GetBoolean() || body.GetProperty("concealed_samples").GetInt64() != 480)
             throw new InvalidOperationException("Adaptive telemetry mismatch");
         var remote = body.GetProperty("remote_audio")[0];
@@ -396,12 +400,16 @@ public static class CatRtcNetSpecTests
         {
             PlayoutChannels = null, TxChannels = 1, ChannelFallback = "server",
             TxTargetKbps = null, NetworkState = null, NsEnabled = null, ConcealedSamples = null,
+            NeuralNsEnabled = null, JitterBufferMs = null, JitterTargetMs = null, RxNackCount = null, TxRetransmitKbps = null,
             RemoteAudio = new[] { sample.RemoteAudio[0] with { DecodedFrames = 0 } }
         });
         var mono = handler.Body;
         if (mono.GetProperty("channel_fallback").GetString() != "server" ||
             mono.TryGetProperty("playout_channels", out _) ||
             mono.TryGetProperty("tx_target_kbps", out _) || mono.TryGetProperty("network_state", out _) ||
+            mono.TryGetProperty("neural_ns_enabled", out _) || mono.TryGetProperty("rx_nack_count", out _) ||
+            mono.TryGetProperty("jitter_target_ms", out _) || mono.TryGetProperty("jitter_buffer_ms", out _) ||
+            mono.TryGetProperty("tx_retransmit_kbps", out _) ||
             mono.TryGetProperty("ns_enabled", out _) || mono.TryGetProperty("concealed_samples", out _) ||
             mono.GetProperty("remote_audio")[0].TryGetProperty("rx_channels", out _))
             throw new InvalidOperationException("Unobserved channels should be absent.");

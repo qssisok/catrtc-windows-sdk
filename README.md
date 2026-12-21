@@ -1,6 +1,6 @@
 # CatRTC Windows SDK
 
-**Keke.CatRTC.Net 1.3.0 · .NET 8 · Windows x64**
+**Keke.CatRTC.Net 1.4.0 · .NET 8 · Windows x64**
 
 在 Windows 桌面应用中加入 CatRTC 语聊房，收听远端音轨，获得麦位授权后发布麦克风音频。与 Android、iOS 同房时，各端使用同一房间 ID、同一服务商和一致的房间加密配置，每个终端使用独立的 UID 和短期 Token。
 
@@ -11,10 +11,10 @@
 ~~~powershell
 if (!(Test-Path .\nuget.config)) { dotnet new nugetconfig }
 dotnet nuget add source https://qssisok.github.io/catrtc-ios-sdk/nuget/index.json --name CatRTC --configfile .\nuget.config
-dotnet add package Keke.CatRTC.Net --version 1.3.0
+dotnet add package Keke.CatRTC.Net --version 1.4.0
 ~~~
 
-NuGet 会还原 Livekit.Rtc.Dotnet 0.1.8 和 NAudio、NAudio.Wasapi、NAudio.Asio 2.2.1。部署时保留 `dotnet publish -c Release -r win-x64` 的完整输出，包括 `livekit_ffi.dll` 和 `catrtc_livekit_ffi.dll`。也可从 [GitHub Releases](https://github.com/qssisok/catrtc-windows-sdk/releases) 下载对应版本的 nupkg，按 SHA256SUMS 校验后加入本地 NuGet 源。
+NuGet 会还原 Livekit.Rtc.Dotnet 0.1.8 和 NAudio、NAudio.Wasapi、NAudio.Asio 2.2.1。部署时保留 `dotnet publish -c Release -r win-x64` 的完整输出，包括 `livekit_ffi.dll`、`catrtc_livekit_ffi.dll` 和 `catrtc_rnnoise.dll`。也可从 [GitHub Releases](https://github.com/qssisok/catrtc-windows-sdk/releases) 下载对应版本的 nupkg，按 SHA256SUMS 校验后加入本地 NuGet 源。
 
 ## 进房与麦位操作
 
@@ -105,7 +105,7 @@ bool restored = rtc.SetMuteRemoteAudioStream("1002", false);
 
 - 在 Windows 隐私设置中允许桌面应用使用麦克风。进房需要有效输出设备，开麦还需要可用输入设备。遇到 `1001` 检查权限，遇到 `1002` 检查设备状态、占用和音频格式。
 - 房间内以 48 kHz PCM 处理人声和伴奏，本机的共享端点格式取决于设备。手工创建配置时默认使用 `MusicStereo`。需要覆盖网关档位时，在进房前调用 `rtc.SetAudioProfile(CatAudioProfile.MusicStereo)`。
-- **共享外放路径启用 WebRTC 回声消除（AEC）。** 以送往输出端的最终单声道或双声道混音为参考，丢弃过期参考。耳机和听筒旁路 AEC。语音和音乐档对麦克风使用 WebRTC 自适应降噪，不开启自动增益和高通。伴奏在处理后混入，`StudioDirect` 旁路 AEC 和降噪。蓝牙设备的实际模式和音质取决于系统、驱动和设备。
+- **共享外放路径启用 WebRTC 回声消除（AEC）。** 以送往输出端的最终单声道或双声道混音为参考，丢弃过期参考。后级在 180 ms 内搜索残留回声的延迟，只有远端占主导且相关性强时才衰减残留。近端说话时快速释放衰减。耳机和听筒旁路 AEC。语音和音乐档对麦克风使用 WebRTC 自适应降噪，随后运行本地 RNNoise 神经网络。每帧 480 个单声道样本，按语音概率和近端能量与对齐后的原声混合，增加 10 ms 算法延迟。模型无法加载时保留 WebRTC 降噪。不开启自动增益和高通。伴奏在处理后混入，`StudioDirect` 旁路 AEC 和降噪。蓝牙设备的实际模式和音质取决于系统、驱动和设备。
 
 ## 弱网与恢复
 
@@ -119,7 +119,15 @@ bool restored = rtc.SetMuteRemoteAudioStream("1002", false);
 
 表中单位为 kbps，表示编码目标上限。开销、冗余和变长编码会使 RTP 实测值与目标不同。加密语聊房禁用 RED 封装，保留 Opus 带内纠错协商。此限制由固定版本的 LiveKit 原生发布器在加密时执行。单连接模式会为 Opus 提议 NACK，只有服务端也接受时才请求重传。重传能否赶上播放时间受网络延迟和缓冲影响。未加密房可请求 RED，实际策略由双方协商决定。接收端由 WebRTC 处理抖动与丢包补偿。补偿采样数无法证明某一特定的冗余或纠错算法生效。
 
-在 Windows x64 宿主中先初始化 CatRTC，避免提前调用 LiveKit 原生方法或为其注册其他 DLL 解析器。SDK 使用独立文件名的扩展运行库。未能加载扩展时沿用上游运行库和初始档位，不上报未经读回的码率。如果网络状态变化但缺少目标，请检查发布目录、进程架构与加载顺序。
+接收端由 NetEq 持续调整缓冲。每个订阅独立观察网络抖动、补偿样本和 NACK。连续两次达到以下任一条件时，将该轨的最小缓冲提高 40 ms，上限 120 ms。连续五次恢复正常降低 40 ms，降至零时解除下限。
+
+- 抖动达到 30 ms。
+- 本周期补偿达到 1,440 个样本。
+- 收到的音轨需要请求重传，且本周期补偿达到 480 个样本。
+
+下限请求不代表实测延迟。实际值请用接收方的缓冲指标核对。服务端的重传预算需在兼容媒体节点启用。客户端保留基于发送方 RTCP 的调档规则，不因重传再次强制降档。评估带宽时，`TxKbps` 已包含 RTP 负载重传，不能再加 `TxRetransmitKbps`。
+
+在 Windows x64 宿主中先初始化 CatRTC，避免提前调用 LiveKit 原生方法或为其注册其他 DLL 解析器。SDK 使用独立文件名的扩展运行库。未能加载扩展时沿用上游运行库和初始档位，不上报未经读回的码率。此时 NetEq 仍运行，额外的缓冲下限和扩展网络指标不可用。如果网络状态变化但缺少目标，请检查发布目录、进程架构与加载顺序。
 
 ## 伴奏与人声处理
 
@@ -161,6 +169,9 @@ bool listening = rtc.EnableInEarMonitoring(true);
 | 回声消除 | 开麦时查看 `AecEnabled`。仅当回声处理器工作且收到新鲜播放参考时为 true。旁路或参考中断时为 false，未发布时为空。`AudioLevel` 取自发送前的处理结果。 |
 | 发送策略 | `TxTargetKbps` 对应 `tx_target_kbps`，取发送器读回值。对照实际 `TxKbps`。新反馈驱动的 `NetworkState` 对应 `network_state`，缺测留空。`UplinkRttMs` 仅用于本地诊断。 |
 | 降噪与丢包补偿 | `NsEnabled` 对应 `ns_enabled`，未采集人声时为空。`ConcealedSamples` 对应 `concealed_samples`，为当前周期各有效接收流实际补偿的样本数增量。首个窗口、计数回绕或数据不完整时为空。 |
+| 神经降噪 | `NeuralNsEnabled` 对应 `neural_ns_enabled`。本周期麦克风经过模型时为 true，旁路时为 false，没有采集或人声静音时留空。 |
+| 抖动缓冲 | `JitterBufferMs` 和 `JitterTargetMs` 对应 `jitter_buffer_ms`、`jitter_target_ms`。将本周期实际与目标缓冲累计时长分别除以发出样本增量，按各轨样本量加权，单位为毫秒。没有发出样本时留空。 |
+| 重传 | `TxRetransmitKbps` 对应 `tx_retransmit_kbps`，根据发送方重传字节差分计算。`RxNackCount` 对应 `rx_nack_count`，为接收方本周期发出的 NACK 报告总数。不能用它代替实际补回的包数。换轨、计数回绕或底层未提供时留空。 |
 | 网络 | 收发码率按 RTP 字节增量计算。上行丢包取远端反馈，下行丢包按接收与丢失包增量计算。RTT 优先取选中候选对，抖动优先取接收端。首次采样、静音、换轨或统计不可用时，部分字段可能为空，不应补零。 |
 | 声道 | 对照 `requested_channels`、`tx_channels`、`remote_audio[].rx_channels`、`playout_channels` 和 `channel_fallback`。例如服务端未声明能力时，音乐档可出现请求 2、上行 1、远端回调 2、降级原因 `server`。 |
 | 伴奏与人声 | 用 `bgm_state`、`bgm_position_ms` 查看进度，以 `bgm_publishing` 核实伴奏是否进入发布轨。仅关人声时可同时出现 `muted=true` 和 `bgm_publishing=true`。 |
@@ -184,6 +195,6 @@ Windows x64 自动测试用延迟和反射路径模拟外放回声，分别测�
 
 ## 从源码构建
 
-在仓库根目录使用 Python 3.12 运行 `python NativeAudio/prepare.py artifacts/native Keke.CatRTC.Net.1.3.0.nupkg`，从已下载的版本包恢复原生库并校验 SHA-256。省略最后一个参数时使用已认证的 GitHub CLI 下载锁定的构建产物，过期后改从对应 Release 恢复。再执行 `dotnet pack CatRTC.Net.csproj -c Release -o artifacts`。
+在仓库根目录使用 Python 3.12 运行 `python NativeAudio/prepare.py artifacts/native Keke.CatRTC.Net.1.4.0.nupkg`，从已下载的版本包恢复原生库并校验 SHA-256。省略最后一个参数时使用已认证的 GitHub CLI 下载锁定的构建产物，过期后改从对应 Release 恢复。再执行 `dotnet pack CatRTC.Net.csproj -c Release -o artifacts`。
 
-[原生构建流程](.github/workflows/native-audio.yml) 固定了上游 LiveKit 提交、Rust 工具链和 WebRTC 压缩包校验值。`NativeAudio/` 包含修改源码、构建和校验脚本。NuGet 的 `build-spec/` 和 `licenses/` 包含对应代码、构建信息和第三方许可。`osx-arm64` 运行库仅供相同 .NET 媒体核心联调，Windows 端点仍须在 Windows 上验证。
+[原生构建流程](.github/workflows/native-audio.yml) 固定了上游 LiveKit 提交、Rust 工具链、WebRTC 压缩包和 [Xiph RNNoise v0.1](https://github.com/xiph/rnnoise/tree/v0.1) 源码校验值。模型编译在独立的本地库内，无需运行时下载。`NativeAudio/` 包含修改源码、构建和校验脚本。NuGet 的 `build-spec/` 和 `licenses/` 包含对应代码、构建信息和第三方许可。`osx-arm64` 运行库仅供相同 .NET 媒体核心联调，Windows 端点仍须在 Windows 上验证。

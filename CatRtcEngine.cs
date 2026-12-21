@@ -564,6 +564,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                     .Select(r => r.Track).ToArray();
                 var meter = s.Audio.TakeMeters();
                 var raw = s.Audio.TakeCaptureLevel();
+                var neural = s.Audio.TakeNeuralStatus();
                 foreach (var receiver in s.Remote.Values)
                 {
                     var (frames, level, channels) = receiver.Take();
@@ -582,6 +583,10 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                     RequestedChannels = s.Channels.Requested,
                     ChannelFallback = s.Channels.Fallback,
                     PlayoutChannels = s.Audio.PlayoutChannels,
+                    NeuralNsEnabled = published != null &&
+                        !s.Music.VoiceMuted && s.Audio.Capturing
+                        ? s.Config.AudioProfile == CatAudioProfile.StudioDirect ? false : neural
+                        : null,
                     NsEnabled = published == null || s.Music.VoiceMuted ? null :
                         s.Config.AudioProfile == CatAudioProfile.StudioDirect ? false : s.Audio.NsEnabled,
                     CaptureLevel = published != null ? raw : null,

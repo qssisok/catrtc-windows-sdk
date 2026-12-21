@@ -37,10 +37,10 @@ def main(root, package=None):
                 subprocess.run(["gh", "run", "download", str(LOCK["run"]), "--repo", REPO,
                                 "--name", "native-" + platform, "--dir", str(root / platform)], check=True)
         except subprocess.CalledProcessError:
-            # GitHub expires workflow artifacts. The immutable NuGet also contains all six files.
+            # GitHub expires workflow artifacts. The immutable NuGet also contains all native assets.
             with tempfile.TemporaryDirectory() as tmp:
-                name = "Keke.CatRTC.Net.1.3.0.nupkg"
-                subprocess.run(["gh", "release", "download", "v1.3.0", "--repo", REPO,
+                name = "Keke.CatRTC.Net.1.4.0.nupkg"
+                subprocess.run(["gh", "release", "download", "v1.4.0", "--repo", REPO,
                                 "--pattern", name, "--dir", tmp], check=True)
                 from_package(Path(tmp) / name, root)
     for key, expected in LOCK["sha256"].items():

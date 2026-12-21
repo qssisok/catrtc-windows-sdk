@@ -29,6 +29,7 @@ internal static class AdaptiveTests
             Require(cap.Target == ceiling && cap.Observe(10, null) == "poor", "Recovery and severe loss");
         }
 
+        CheckReceiver();
         var stats = new CatRtpStatistics();
         CatMediaSample Read(int tick, ulong? concealed, ulong number)
         {
@@ -57,5 +58,53 @@ internal static class AdaptiveTests
         Require(Read(4, 0, 3).ConcealedSamples == null && Read(5, null, 4).ConcealedSamples == null &&
             Read(6, 1000, 5).ConcealedSamples == null, "Counter reset or missing");
         Console.WriteLine("PASS fresh uplink feedback, hysteresis, all profiles and loss concealment counters");
+    }
+
+    private static void CheckReceiver()
+    {
+        var floor = new RoomJitterControl();
+        Require(floor.Observe(.04, 0, 0) == 0 && floor.Observe(.03, 0, 0) == 40, "persistent jitter");
+        Require(floor.Observe(null, 480, 1) == 40 && floor.Observe(null, 1440, 0) == 80, "late repair");
+        for (int i = 0; i < 10; ++i) floor.Observe(.1, 0, 0);
+        Require(floor.MinimumMs == 120 && floor.Observe(null, null, null) == 120, "bounded floor");
+        for (int i = 0; i < 15; ++i) floor.Observe(.002, 0, 3);
+        Require(floor.MinimumMs == 0, "release to NetEq on healthy playout");
+
+        var stats = new CatRtpStatistics();
+        CatMediaSample Read(int tick, uint source, int count, bool extended = true)
+        {
+            var received = new RtcStats[2];
+            for (int i = 0; i < 2; ++i)
+                received[i] = new RtcStats { InboundRtp = new() {
+                    Rtc = new() { Id = "rx" + i, Timestamp = tick * 1000000L },
+                    Stream = new() { Kind = "audio", Ssrc = (uint)i + source },
+                    Inbound = new() {
+                        NackCount = (uint)(count * (i + 1)),
+                        JitterBufferDelay = count * (i == 0 ? 2.0 : 18.0),
+                        JitterBufferTargetDelay = count * (i == 0 ? 3.0 : 21.0),
+                        JitterBufferEmittedCount = (ulong)(count * (i == 0 ? 100 : 300))
+                    }
+                } };
+            var outbound = new RtcStats { OutboundRtp = new() {
+                Rtc = new() { Id = "tx", Timestamp = tick * 1000000L },
+                Stream = new() { Kind = "audio", Ssrc = source },
+                Sent = new() { BytesSent = (ulong)count * 10000 },
+                Outbound = new() { RetransmittedBytesSent = (ulong)count * 1500 }
+            } };
+            return stats.Measure(new(CatRole.Broadcaster, false), new[] {
+                new CatRtpStatistics.Report("local", true, tick * Stopwatch.Frequency, new[] { outbound }, extended),
+                new CatRtpStatistics.Report("remote", false, tick * Stopwatch.Frequency, received, extended)
+            });
+        }
+        static bool Unknown(CatMediaSample s) => s is
+            { RxNackCount: null, TxRetransmitKbps: null, JitterBufferMs: null, JitterTargetMs: null };
+        Require(Unknown(Read(1, 41, 1)), "first sample is a baseline");
+        Require(Read(2, 41, 2) is { RxNackCount: 3, TxRetransmitKbps: 12,
+            JitterBufferMs: 50, JitterTargetMs: 60 }, "weighted delay and payload deltas");
+        Require(Unknown(Read(3, 51, 3)) && Unknown(Read(4, 51, 1)), "replaced source and counter reset");
+        Require(Read(5, 51, 1) is { RxNackCount: 0, TxRetransmitKbps: 0,
+            JitterBufferMs: null, JitterTargetMs: null }, "measured zero vs no emitted samples");
+        Require(Unknown(Read(6, 51, 2, false)) && Unknown(Read(7, 51, 3)), "runtime missing metrics");
+        Console.WriteLine("PASS measured delay, target, receiver NACK and uplink retransmission counters");
     }
 }

@@ -29,6 +29,14 @@ public sealed record CatMediaSample(
     public int? TxTargetKbps { get; init; }
     public string? NetworkState { get; init; }
     public bool? NsEnabled { get; init; }
+    /// <summary>Actual and target NetEq delays, weighted by emitted samples over this interval.</summary>
+    public int? JitterBufferMs { get; init; }
+    public int? JitterTargetMs { get; init; }
+    /// <summary>Retransmitted RTP payload only. The sender bitrate already includes these bytes.</summary>
+    public double? TxRetransmitKbps { get; init; }
+    /// <summary>Receiver NACK messages sent, not recovered packets.</summary>
+    public long? RxNackCount { get; init; }
+    public bool? NeuralNsEnabled { get; init; }
     public long? ConcealedSamples { get; init; }
     /// <summary>Fresh sender-side RTCP feedback. ICE and receiver measurements never drive the encoder.</summary>
     public int? UplinkRttMs { get; init; }

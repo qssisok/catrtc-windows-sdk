@@ -23,6 +23,8 @@ internal static class EchoCancellationTests
         CheckPath(57, reflection: true);
         CheckPath(90);
         CheckPath(57, reflection: true, channels: 2);
+        CheckPath(38, reflection: true, channels: 2, changing: true);
+        CheckResidualGuard();
     }
 
     private static void CheckNoiseAndSpeech()
@@ -53,9 +55,13 @@ internal static class EchoCancellationTests
                 if (tick >= 350) output[(tick - 350) * Frame + i] = mic[i];
             }
         }
+        bool? neural = ns.TakeNeuralStatus();
+        if (neural == null || ns.TakeNeuralStatus() != null ||
+            (Environment.GetEnvironmentVariable("CATRTC_REQUIRE_ADAPTIVE") == "1" && neural != true))
+            throw new InvalidOperationException("Neural suppression status or sampling interval incorrect.");
         double attenuation = 10 * Math.Log10(power / Math.Max(1, remaining));
         var fidelity = Fidelity(input, output);
-        Console.WriteLine($"NS steady-noise={attenuation:F1}dB voice-gain={fidelity.Gain:F2}dB r={fidelity.Correlation:F3}");
+        Console.WriteLine($"NS neural={neural} steady-noise={attenuation:F1}dB voice-gain={fidelity.Gain:F2}dB r={fidelity.Correlation:F3}");
         if (ns.Active || !ns.SuppressionActive || attenuation < 5 || Math.Abs(fidelity.Gain) > 3 ||
             fidelity.Correlation < .8) throw new InvalidOperationException("Noise or near speech check failed.");
     }
@@ -84,7 +90,7 @@ internal static class EchoCancellationTests
 
     // Use independent, time-varying broadband signals. Tones alone
     // cannot prove an adaptive filter has identified the acoustic delay.
-    private static void CheckPath(int delayMs, bool reflection = false, int channels = 1)
+    private static void CheckPath(int delayMs, bool reflection = false, int channels = 1, bool changing = false)
     {
         using var aec = new RoomEchoCanceller(renderChannels: channels);
         var mixer = new CatRoomAudio.RoomPlayout { Echo = aec };
@@ -94,7 +100,8 @@ internal static class EchoCancellationTests
         var playback = MemoryMarshal.Cast<byte, short>(speaker.AsSpan());
         var mic = new short[Frame];
         int extra = reflection ? 13 * 48 : 0;
-        var history = new short[48 * delayMs + extra];
+        var history = new short[changing ? 160 * 48 : 48 * delayMs + extra];
+        double transitionIn = 0, transitionOut = 0;
         var random = new Random(705);
         double f = 0, n = 0, phase = 0;
         double before = 0, after = 0;
@@ -122,6 +129,17 @@ internal static class EchoCancellationTests
             {
                 double echo = history[(pos + extra) % history.Length] * 0.42;
                 if (reflection) echo += history[pos] * 0.16;
+                if (changing)
+                {
+                    // Move the speaker once during far-only speech and again during double talk.
+                    int path = tick < 360 ? delayMs : tick < 710 ? 83 : 47;
+                    int direct = pos + history.Length - 48 * path;
+                    echo = history[direct % history.Length] * .39
+                         + history[(direct - 13 * 48) % history.Length] * .17
+                         - history[(direct - 28 * 48) % history.Length] * .11
+                         + history[(direct - 61 * 48) % history.Length] * .08;
+                    if (tick >= 360 && tick < 400) transitionIn += echo * echo;
+                }
                 history[pos] = channels == 1 ? playback[i] : (short)((playback[i * 2] + playback[i * 2 + 1]) / 2);
                 pos = (pos + 1) % history.Length;
                 // Swept vocal harmonics plus independent breath noise and a syllabic envelope.
@@ -139,10 +157,17 @@ internal static class EchoCancellationTests
             for (int i = 0; i < Frame; i++)
             {
                 double sample = mic[i];
+                if (changing && tick >= 360 && tick < 400) transitionOut += sample * sample;
                 if (tick >= 400 && tick < 600) after += sample * sample;
                 if (tick >= 700 && tick < 800) mixed[(tick - 700) * Frame + i] = sample;
                 if (tick >= 900) speech[(tick - 900) * Frame + i] = sample;
             }
+        }
+        if (changing)
+        {
+            double transition = 10 * Math.Log10(transitionIn / Math.Max(1, transitionOut));
+            Console.WriteLine($"AEC moving 38/83/47ms, reflections 13/28/61ms, first 400ms ERLE={transition:F1}dB");
+            if (!double.IsFinite(transition) || transition < 8) throw new InvalidOperationException("Path switch");
         }
         double erle = 10 * Math.Log10(before / Math.Max(after, 1));
         var solo = Fidelity(near, speech);
@@ -154,22 +179,59 @@ internal static class EchoCancellationTests
             throw new InvalidOperationException("AEC attenuation or voice preservation failed");
     }
 
+    // Exercise the post-filter directly to distinguish its effect from the WebRTC AEC.
+    private static void CheckResidualGuard()
+    {
+        var guard = new RoomResidualEcho();
+        var rng = new Random(12);
+        var render = new short[Frame];
+        var mic = new short[Frame];
+        var history = new short[Frame * 12];
+        double echoIn = 0, echoOut = 0, voiceIn = 0, voiceOut = 0;
+        for (int tick = 0; tick < 300; tick++)
+        {
+            int page = tick % 12;
+            int delay = tick < 100 ? 3 : 8;
+            for (int i = 0; i < Frame; i++)
+            {
+                render[i] = history[page * Frame + i] = (short)rng.Next(-4000, 4000);
+                mic[i] = (short)(history[(page + 12 - delay) % 12 * Frame + i] * .25 +
+                    (tick >= 200 ? rng.Next(-2400, 2400) : 0));
+                if (tick is >= 20 and < 200) echoIn += (double)mic[i] * mic[i];
+                if (tick >= 200) voiceIn += (double)mic[i] * mic[i];
+            }
+            guard.Reference(render, 1);
+            guard.Process(mic, true);
+            foreach (int value in mic)
+            {
+                if (tick is >= 20 and < 200) echoOut += value * value;
+                if (tick >= 200) voiceOut += value * value;
+            }
+        }
+        double erle = 10 * Math.Log10(echoIn / Math.Max(1, echoOut));
+        double loss = 10 * Math.Log10(voiceIn / Math.Max(1, voiceOut));
+        Console.WriteLine($"AEC residual only ERLE={erle:F1}dB double-talk loss={loss:F2}dB");
+        if (erle < 8 || Math.Abs(loss) > 1) throw new InvalidOperationException("Residual echo guard");
+    }
+
     // Account for processing latency before comparing the input and output waveforms.
     private static (double Gain, double Correlation, int Delay) Fidelity(double[] input, double[] output)
     {
         double xx = 0, yy = 0, best = 0;
-        for (int i = 0; i < input.Length; i++)
-        {
-            xx += input[i] * input[i];
-            yy += output[i] * output[i];
-        }
-        // AEC and spectral suppression each maintain a short analysis window.
+        // Allow the 10 ms RNNoise lookahead in addition to AEC and spectral suppression.
         int delay = 0;
-        for (int lag = 0; lag < Frame * 2; ++lag)
+        for (int lag = 0; lag < Frame * 3; ++lag)
         {
             double xy = 0;
             for (int i = lag; i < input.Length; ++i) xy += input[i - lag] * output[i];
             if (xy > best) { delay = lag; best = xy; }
+        }
+        // Normalize on the same overlap used for the cross-correlation. Prefix and
+        // suffix belong to different windows when the algorithm has non-zero latency.
+        for (int i = delay; i < input.Length; ++i)
+        {
+            xx += input[i - delay] * input[i - delay];
+            yy += output[i] * output[i];
         }
         return (10 * Math.Log10(Math.Max(1, yy) / xx), best / Math.Sqrt(Math.Max(1, xx * yy)), delay);
     }

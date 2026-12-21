@@ -13,7 +13,7 @@
 
     <!-- NuGet Package Publishing Metadata -->
     <PackageId>Keke.CatRTC.Net</PackageId>
-    <Version>1.3.0</Version>
+    <Version>1.4.0</Version>
     <Authors>Keke Audio Team</Authors>
     <Company>Shanghai Bilby Network Technology Co., Ltd.</Company>
     <Product>CatRTC Windows SDK</Product>
@@ -41,11 +41,13 @@
 
   <ItemGroup Condition="Exists('$(CatRtcNativeDir)/mac-arm64/build.json')">
     <None Include="$(CatRtcNativeDir)/mac-arm64/libcatrtc_livekit_ffi.dylib" Pack="true" PackagePath="runtimes/osx-arm64/native/" />
+    <None Include="$(CatRtcNativeDir)/mac-arm64/libcatrtc_rnnoise.dylib" Pack="true" PackagePath="runtimes/osx-arm64/native/" />
     <None Include="$(CatRtcNativeDir)/mac-arm64/build.json;$(CatRtcNativeDir)/mac-arm64/THIRD-PARTY-NOTICES.txt" Pack="true" PackagePath="licenses/osx-arm64/" />
   </ItemGroup>
 
   <ItemGroup Condition="Exists('$(CatRtcNativeDir)/win-x64/build.json')">
     <None Include="$(CatRtcNativeDir)/win-x64/catrtc_livekit_ffi.dll" Pack="true" PackagePath="runtimes/win-x64/native/" />
+    <None Include="$(CatRtcNativeDir)/win-x64/catrtc_rnnoise.dll" Pack="true" PackagePath="runtimes/win-x64/native/" />
     <None Include="$(CatRtcNativeDir)/win-x64/build.json;$(CatRtcNativeDir)/win-x64/THIRD-PARTY-NOTICES.txt" Pack="true" PackagePath="licenses/win-x64/" />
   </ItemGroup>
 

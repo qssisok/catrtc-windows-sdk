@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using LiveKit.Rtc;
+using Keke.CatRTC.Net.Audio;
 using RtcStats = LiveKit.Proto.RtcStats;
 
 namespace Keke.CatRTC.Net.Protocol;
@@ -9,29 +10,86 @@ internal sealed class CatRtpStatistics
 {
     private readonly record struct StreamKey(string TrackSid, string Id, uint Ssrc);
     private readonly record struct Counter(
-        long SampledAt, long? RtcTimestamp, ulong? Bytes, ulong? Received, long? Lost, ulong? Concealed = null);
+        long SampledAt, long? RtcTimestamp, ulong? Bytes, ulong? Received, long? Lost, ulong? Concealed = null,
+        ulong? Retransmitted = null, uint? Nacks = null, double? Jitter = null, ulong? Emitted = null,
+        double? Delay = null, double? Target = null);
+
+    private readonly record struct Delta(double? Kbps, double? LossPct, long? Concealed,
+        double? RetransmitKbps, long? Nacks, int? DelayMs, int? TargetMs);
 
     private sealed class Window
     {
         private Dictionary<StreamKey, Counter> _previous = new();
 
-        public (double? Kbps, double? LossPct, long? Concealed) Update(Dictionary<StreamKey, Counter> current)
+        private readonly Dictionary<StreamKey, RoomJitterControl> _floors = new();
+
+        private static int? AverageMs(double accumulated, double emitted)
+        {
+            double value = accumulated * 1000 / emitted;
+            return value is >= 0 and <= int.MaxValue
+                ? (int)Math.Round(value, MidpointRounding.AwayFromZero) : null;
+        }
+
+        public Delta Update(Dictionary<StreamKey, Counter> current, bool receiver = false)
         {
             double? kbps = null;
             double received = 0, lost = 0;
             long concealed = 0;
-            int known = 0;
+            int known = 0, haveNacks = 0, haveRetransmissions = 0, haveDelay = 0, haveTarget = 0;
+            long nacks = 0;
+            double retransmissions = 0, delay = 0, target = 0, emitted = 0;
+            if (receiver)
+            {
+                foreach (var key in _floors.Keys.Where(k => !current.ContainsKey(k)).ToArray())
+                {
+                    _floors[key].Apply(key.TrackSid, 0);
+                    _floors.Remove(key);
+                }
+            }
             foreach (var (key, now) in current)
             {
                 if (!_previous.TryGetValue(key, out var old)) continue;
                 if (now.RtcTimestamp <= old.RtcTimestamp) continue;
                 var seconds = Stopwatch.GetElapsedTime(old.SampledAt, now.SampledAt).TotalSeconds;
                 if (seconds is <= 0 or >= 5) continue;
+                if (now.Retransmitted is ulong total && old.Retransmitted is ulong previous && total >= previous)
+                {
+                    retransmissions += (total - previous) * .008 / seconds;
+                    ++haveRetransmissions;
+                }
+                uint? reports = null;
+                if (now.Nacks is uint sent && old.Nacks is uint initial && sent >= initial)
+                {
+                    reports = sent - initial;
+                    nacks += reports.Value;
+                    ++haveNacks;
+                }
+                if (now.Emitted is ulong samples && old.Emitted is ulong first && samples >= first)
+                {
+                    emitted += samples - first;
+                    if (now.Delay >= old.Delay)
+                    {
+                        if (samples > first) delay += now.Delay!.Value - old.Delay!.Value;
+                        ++haveDelay;
+                    }
+                    if (now.Target >= old.Target)
+                    {
+                        if (samples > first) target += now.Target!.Value - old.Target!.Value;
+                        ++haveTarget;
+                    }
+                }
+                ulong? plc = null;
                 if (now.Concealed is ulong count && old.Concealed is ulong before &&
                     count >= before && count - before <= (ulong)(long.MaxValue - concealed))
                 {
-                    concealed += (long)(count - before);
+                    plc = count - before;
+                    concealed += (long)plc;
                     ++known;
+                }
+                if (receiver)
+                {
+                    if (!_floors.TryGetValue(key, out var control)) _floors[key] = control = new();
+                    control.Apply(key.TrackSid, control.Observe(now.Jitter, plc, reports));
                 }
                 if (now.Bytes is ulong bytes && old.Bytes is ulong prevBytes && bytes >= prevBytes)
                     kbps = (kbps ?? 0) + (bytes - prevBytes) * 0.008 / seconds;
@@ -45,8 +103,13 @@ internal sealed class CatRtpStatistics
             }
             // Subscriptions, mutes and republished SSRCs start a new interval.
             _previous = current;
-            return (kbps, received + lost > 0 ? lost * 100 / (received + lost) : null,
-                known > 0 && known == current.Count ? concealed : null);
+            bool Complete(int valid) => valid > 0 && valid == current.Count;
+            return new Delta(kbps, received + lost > 0 ? lost * 100 / (received + lost) : null,
+                Complete(known) ? concealed : null,
+                Complete(haveRetransmissions) ? retransmissions : null,
+                Complete(haveNacks) ? nacks : null,
+                Complete(haveDelay) && emitted > 0 ? AverageMs(delay, emitted) : null,
+                Complete(haveTarget) && emitted > 0 ? AverageMs(target, emitted) : null);
         }
     }
 
@@ -77,7 +140,7 @@ internal sealed class CatRtpStatistics
     }
 
     private readonly Window _tx = new(), _rx = new();
-    internal readonly record struct Report(string Sid, bool Sending, long SampledAt, IReadOnlyList<RtcStats> Stats);
+    internal readonly record struct Report(string Sid, bool Sending, long SampledAt, IReadOnlyList<RtcStats> Stats, bool Extended = true);
 
     private static async Task<Report> ReadAsync(Track track, bool sending, CancellationToken token)
     {
@@ -85,7 +148,7 @@ internal sealed class CatRtpStatistics
         {
             var stats = await track.GetStatsAsync(token).ConfigureAwait(false);
             // Compare counters over the elapsed monotonic time between the two reads.
-            return new Report(track.Sid, sending, Stopwatch.GetTimestamp(), stats);
+            return new Report(track.Sid, sending, Stopwatch.GetTimestamp(), stats, RoomNativeAudio.HasExtendedStats);
         }
         catch (Exception e) when (e is OperationCanceledException or TimeoutException or InvalidOperationException)
         {
@@ -140,9 +203,12 @@ internal sealed class CatRtpStatistics
                 if (report.Sending)
                 {
                     if (s.OutboundRtp is { Rtc: { } local, Stream: { Kind: "audio", HasSsrc: true } up,
-                            Sent: { HasBytesSent: true } sent })
+                            Sent: { HasBytesSent: true } sent } output)
                         tx[new StreamKey(report.Sid, local.Id, up.Ssrc)] = new Counter(report.SampledAt,
-                            local.HasTimestamp ? local.Timestamp : null, sent.BytesSent, null, null);
+                            local.HasTimestamp ? local.Timestamp : null, sent.BytesSent, null, null,
+                            Retransmitted: report.Extended && output.Outbound is
+                                { HasRetransmittedBytesSent: true, RetransmittedBytesSent: < ulong.MaxValue } counter
+                                ? counter.RetransmittedBytesSent : null);
 
                     if (s.RemoteInboundRtp is not { Stream.Kind: "audio" } feedback) continue;
                     if (feedback.Received is { HasJitter: true } remote)
@@ -155,24 +221,37 @@ internal sealed class CatRtpStatistics
                 else if (s.InboundRtp is { Rtc: { } inbound, Stream: { Kind: "audio", HasSsrc: true } down } data)
                 {
                     var recv = data.Received;
+                    var extended = report.Extended ? data.Inbound : null;
                     if (recv?.HasJitter == true) jitter = MaxMs(jitter, recv.Jitter);
                     rx[new StreamKey(report.Sid, inbound.Id, down.Ssrc)] = new Counter(report.SampledAt,
                         inbound.HasTimestamp ? inbound.Timestamp : null,
                         data.Inbound?.HasBytesReceived == true ? data.Inbound.BytesReceived : null,
                         recv?.HasPacketsReceived == true ? recv.PacketsReceived : null,
                         recv?.HasPacketsLost == true ? recv.PacketsLost : null,
-                        data.Inbound?.HasConcealedSamples == true ? data.Inbound.ConcealedSamples : null);
+                        data.Inbound?.HasConcealedSamples == true ? data.Inbound.ConcealedSamples : null,
+                        Nacks: extended is { HasNackCount: true, NackCount: < uint.MaxValue } ? extended.NackCount : null,
+                        Jitter: recv?.HasJitter == true ? recv.Jitter : null,
+                        Emitted: extended is { HasJitterBufferEmittedCount: true, JitterBufferEmittedCount: < ulong.MaxValue }
+                            ? extended.JitterBufferEmittedCount : null,
+                        Delay: extended is { HasJitterBufferDelay: true, JitterBufferDelay: >= 0 and < double.PositiveInfinity }
+                            ? extended.JitterBufferDelay : null,
+                        Target: extended is { HasJitterBufferTargetDelay: true, JitterBufferTargetDelay: >= 0 and < double.PositiveInfinity }
+                            ? extended.JitterBufferTargetDelay : null);
                 }
             }
         }
 
         var upload = _tx.Update(tx);
-        var download = _rx.Update(rx);
+        var download = _rx.Update(rx, receiver: true);
         return baseline with
         {
             TxKbps = upload.Kbps, RxKbps = download.Kbps,
             TxLossPct = txLoss, RxLossPct = download.LossPct,
             UplinkRttMs = feedbackRtt,
+            TxRetransmitKbps = upload.RetransmitKbps,
+            RxNackCount = allReceived ? download.Nacks : null,
+            JitterBufferMs = allReceived ? download.DelayMs : null,
+            JitterTargetMs = allReceived ? download.TargetMs : null,
             ConcealedSamples = allReceived ? download.Concealed : null,
             RttMs = iceRtt ?? feedbackRtt, JitterMs = jitter ?? feedbackJitter
         };

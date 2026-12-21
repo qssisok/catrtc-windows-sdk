@@ -19,11 +19,19 @@ internal sealed class RoomEchoCanceller : IDisposable
     private readonly AudioFrame _render;
     private readonly AudioFrame _capture = AudioFrame.Create(48000, 1, FrameLength);
     private readonly AudioProcessingModule _module;
+    private readonly RoomNeuralSuppressor? _neural;
+    private readonly RoomResidualEcho? _residual;
+    private int _processed;
+    internal bool? TakeNeuralStatus() => Interlocked.Exchange(ref _processed, 0) switch
+    {
+        1 => false, 2 => true, _ => null
+    };
 
     internal RoomEchoCanceller(bool echo = true, int renderChannels = 1)
     {
         if (renderChannels is not (1 or 2)) throw new ArgumentOutOfRangeException(nameof(renderChannels));
         _echo = echo;
+        _residual = echo ? new RoomResidualEcho() : null;
         RenderChannels = renderChannels;
         _renderSize = FrameLength * renderChannels;
         _queue = new short[QueueLength * _renderSize];
@@ -31,6 +39,7 @@ internal sealed class RoomEchoCanceller : IDisposable
         // One APM handles AEC and WebRTC's adaptive spectral noise estimator together.
         // No AGC or high pass in the music path. Accompaniment is mixed after this stage.
         _module = new AudioProcessingModule(echoCancellation: echo, noiseSuppression: true);
+        _neural = RoomNeuralSuppressor.TryCreate();
     }
 
     internal static RoomEchoCanceller? Create(CatAudioProfile profile, string? route, int channels) =>
@@ -92,18 +101,23 @@ internal sealed class RoomEchoCanceller : IDisposable
         bool processedReference = false;
         for (int i = 0; _echo && i < QueueLength && TryRead(); i++)
         {
+            _residual?.Reference(_render.Data, RenderChannels);
             _module.ProcessReverseStream(_render);
             processedReference = true;
         }
         samples.CopyTo(_capture.DataMutable);
         _module.ProcessStream(_capture);
         _capture.Data.CopyTo(samples);
+        _residual?.Process(samples, processedReference);
+        if (_neural?.Process(samples) == true) Interlocked.Exchange(ref _processed, 2);
+        else Interlocked.CompareExchange(ref _processed, 1, 0);
         SuppressionActive = true;
         _framesWithoutReference = processedReference ? 0 : Math.Min(QueueLength, _framesWithoutReference + 1);
     }
 
     public void Dispose()
     {
+        _neural?.Dispose();
         _module.Dispose();
         SuppressionActive = false;
         _framesWithoutReference = QueueLength;

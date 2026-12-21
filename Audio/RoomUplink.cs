@@ -63,7 +63,15 @@ internal static class RoomNativeAudio
 {
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate uint AudioRate(byte[] sid, nuint length, uint limitBps);
-    private static AudioRate? _rate;
+    private static AudioRate? _rate, _jitter;
+    internal static bool HasExtendedStats => _jitter != null;
+    internal static bool SetJitterMinimum(string sid, int milliseconds)
+    {
+        if (_jitter is not { } update || string.IsNullOrEmpty(sid) || milliseconds is < 0 or > 200) return false;
+        byte[] key = Encoding.UTF8.GetBytes(sid);
+        return update(key, (nuint)key.Length, (uint)milliseconds) == 1;
+    }
+
     internal static bool Available => _rate != null;
 
     // The extended runtime has a distinct name. Route all calls from the pinned LiveKit binding
@@ -88,6 +96,8 @@ internal static class RoomNativeAudio
             NativeLibrary.SetDllImportResolver(typeof(Room).Assembly,
                 (name, _, _) => name == "livekit_ffi" ? handle : IntPtr.Zero);
             _rate = rate;
+            if (NativeLibrary.TryGetExport(handle, "catrtc_audio_jitter", out var receiver))
+                _jitter = Marshal.GetDelegateForFunctionPointer<AudioRate>(receiver);
         }
         catch (InvalidOperationException)
         {

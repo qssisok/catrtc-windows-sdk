@@ -131,6 +131,15 @@ internal static class RoomSmoke
         // All writes/readbacks use the real native sender of this encrypted publication.
         await UntilAsync(() => a.Last is { TxTargetKbps: 128, NetworkState: "good", TxKbps: > 0 }, ct);
         string sid = a.Engine.CurrentAudioPublication ?? throw new InvalidOperationException("No publication");
+        await UntilAsync(() => b.Last is { JitterBufferMs: > 0, JitterTargetMs: > 0, RxNackCount: >= 0 }, ct);
+        var previous = b.Last!;
+        Console.WriteLine($"NetEq initial={previous.JitterBufferMs}/{previous.JitterTargetMs}ms sender retries={a.Last?.TxRetransmitKbps}kbps");
+        Check(RoomNativeAudio.SetJitterMinimum(sid, 120), "set receiver delay");
+        await UntilAsync(() => b.Last is { JitterTargetMs: >= 100, JitterBufferMs: >= 70 }, ct);
+        var raised = b.Last!;
+        Check(RoomNativeAudio.SetJitterMinimum(sid, 0), "release receiver delay");
+        await UntilAsync(() => b.Last is { JitterTargetMs: < 100 }, ct);
+        Console.WriteLine($"PASS native NetEq requested 120ms, actual/target={raised.JitterBufferMs}/{raised.JitterTargetMs}ms, released target={b.Last?.JitterTargetMs}ms");
         var uplink = new RoomUplink(CatAudioProfile.MusicStereo);
         var sample = new CatMediaSample(CatRole.Broadcaster, false, TxLossPct: 14);
         Check(uplink.Apply(sample, sid) is { TxTargetKbps: 64, NetworkState: "poor" }, "downshift");

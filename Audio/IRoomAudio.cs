@@ -6,6 +6,7 @@ internal interface IRoomAudio : IDisposable
     bool Capturing { get; }
     bool AecEnabled { get; }
     bool? NsEnabled => Capturing ? Output.Echo?.SuppressionActive : null;
+    bool? TakeNeuralStatus() => Output.Echo?.TakeNeuralStatus();
     bool Playing { get; }
     string? Input { get; }
     string? Route { get; }
