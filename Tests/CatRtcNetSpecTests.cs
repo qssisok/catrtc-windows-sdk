@@ -26,6 +26,7 @@ public static class CatRtcNetSpecTests
         VerifyAes128GcmFrameCryptorAndSdpRewriter();
         VerifyRoomPlayout();
         VerifyUserPlayback();
+        VerifyChannelPolicy();
         VerifyRecoveryRules();
         MusicTests.Run();
         EchoCancellationTests.Run();
@@ -175,6 +176,34 @@ public static class CatRtcNetSpecTests
         if (Mix() != 1000) throw new InvalidOperationException("UID settings leaked into a new room");
     }
 
+    private static void VerifyChannelPolicy()
+    {
+        var legacy = new CatRtcConfig("catrtc", "room", "test", "abc", "wss://example.test");
+        var current = legacy with { StereoSupported = true };
+        foreach (var config in new[] { legacy, current })
+        {
+            if (RoomChannels.Select(config with { AudioProfile = CatAudioProfile.VoiceChat }, true) !=
+                new RoomChannels(1, 1, 1, null))
+                throw new InvalidOperationException("Voice always requests mono.");
+            foreach (var profile in new[] { CatAudioProfile.MusicStereo, CatAudioProfile.StudioDirect })
+            {
+                var cfg = config with { AudioProfile = profile };
+                if (RoomChannels.Select(cfg, false) != new RoomChannels(1, 1, 2, null) ||
+                    RoomChannels.Select(cfg, true) != (cfg.StereoSupported
+                        ? new RoomChannels(2, 2, 2, null) : new RoomChannels(2, 1, 2, "server")))
+                    throw new InvalidOperationException("Uplink preference must not change listener layout.");
+            }
+        }
+
+        var music = new RoomMusic();
+        music.Gain(publish: 100);
+        music.Start(new short[] { 6000, -2000 }, -1, music.BeginLoad());
+        music.Render(new int[960], 2, false, true);
+        var mono = new short[480];
+        if (!music.Mix(new short[480], music.VoiceEpoch, mono) || mono.Any(x => x != 2000))
+            throw new InvalidOperationException("Expected an equal-weight arithmetic mean of L/R.");
+    }
+
     private static void VerifyRecoveryRules()
     {
         var before = new CatRtcConfig("catrtc", "room", "alice", "abc", "wss://example.test",
@@ -277,9 +306,19 @@ public static class CatRtcNetSpecTests
         var session = await gateway.FetchJoinConfigAsync(room.uid, room.room_id);
         if (handler.Path != "/client/v2/rtc/token" || handler.Seat != null || handler.Auth != null ||
             handler.Body.GetProperty("platform").GetString() != "windows" ||
-            session.AudioProfile != CatAudioProfile.MusicStereo || session.EncryptionSalt != room.encryption.salt ||
+            session.StereoSupported || session.AudioProfile != CatAudioProfile.MusicStereo || session.EncryptionSalt != room.encryption.salt ||
             session.EncryptionKey != room.encryption.key || session.WsUrl != room.catrtc_config.ws_url)
             throw new InvalidOperationException("Gateway token request or parsed room settings mismatch");
+
+        foreach (bool value in new[] { true, false })
+        {
+            var grant = new { room.provider, room.route_version, room.uid, room.room_id, room.token,
+                catrtc_config = new { room.catrtc_config.ws_url, room.catrtc_config.audio_profile,
+                    stereo_supported = value }, room.encryption };
+            handler.Response = new { code = 0, data = grant };
+            if ((await gateway.FetchJoinConfigAsync(room.uid, room.room_id)).StereoSupported != value)
+                throw new InvalidOperationException("Stereo grant was not refreshed.");
+        }
 
         bool refused = false;
         handler.Response = new { code = 0, data = room with { uid = "1002" } };
@@ -313,7 +352,8 @@ public static class CatRtcNetSpecTests
             CaptureLevel = 64, BgmState = "playing", BgmPlaying = true,
             BgmPositionMs = 760, BgmLocalVolume = 25, BgmPublishVolume = 50, BgmPublishing = true,
             VoiceEffect = "deep", Reverb = "hall", EarMonitoring = false, TxChannels = 2,
-            RemoteAudio = new[] { new CatRemoteAudioSample("bob", 48000, 42, true, 75, 0, null) }
+            RequestedChannels = 2, PlayoutChannels = 1,
+            RemoteAudio = new[] { new CatRemoteAudioSample("bob", 48000, 42, true, 75, 0, null) { RxChannels = 2 } }
         };
         await business.ReportTelemetryAsync(session, "stats", sample);
         var body = handler.Body;
@@ -324,6 +364,10 @@ public static class CatRtcNetSpecTests
             body.GetProperty("ear_monitoring").GetBoolean() || body.GetProperty("tx_channels").GetInt32() != 2)
             throw new InvalidOperationException("Music telemetry wire mismatch");
         var remote = body.GetProperty("remote_audio")[0];
+        if (body.GetProperty("requested_channels").GetInt32() != 2 ||
+            body.GetProperty("playout_channels").GetInt32() != 1 ||
+            remote.GetProperty("rx_channels").GetInt32() != 2 || body.TryGetProperty("channel_fallback", out _))
+            throw new InvalidOperationException("Channel telemetry wire mismatch");
         if (renewals != 3 || remote.GetProperty("uid").GetString() != "bob" ||
             remote.GetProperty("decoded_frames").GetInt32() != 48000 ||
             remote.GetProperty("audio_level").GetInt32() != 42 ||
@@ -341,6 +385,17 @@ public static class CatRtcNetSpecTests
             body.TryGetProperty("decoded_frames", out _) || body.TryGetProperty("rendered_level", out _) ||
             body.TryGetProperty("rendered_frames", out _) || body.TryGetProperty("token", out _))
             throw new InvalidOperationException("Telemetry must preserve zero, omit unknowns and keep diagnostics local");
+
+        await gateway.ReportTelemetryAsync(session, "stats", sample with
+        {
+            PlayoutChannels = null, TxChannels = 1, ChannelFallback = "server",
+            RemoteAudio = new[] { sample.RemoteAudio[0] with { DecodedFrames = 0 } }
+        });
+        var mono = handler.Body;
+        if (mono.GetProperty("channel_fallback").GetString() != "server" ||
+            mono.TryGetProperty("playout_channels", out _) ||
+            mono.GetProperty("remote_audio")[0].TryGetProperty("rx_channels", out _))
+            throw new InvalidOperationException("Unobserved channels should be absent.");
 
         await gateway.ReportTelemetryAsync(session, "leave", null);
         if (handler.Body.GetProperty("event").GetString() != "leave" ||

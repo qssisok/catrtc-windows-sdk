@@ -155,6 +155,7 @@ public sealed partial class CatRtcEngine
                     var room = new Room();
                     s.Room = room;
                     old.Dispose();
+                    if (_profile.HasValue) updated = updated with { AudioProfile = _profile.Value };
                     await room.ConnectAsync(updated.WsUrl!, updated.Token, MakeOptions(updated), ct).ConfigureAwait(false);
                     ct.ThrowIfCancellationRequested();
                     if (!room.IsConnected || room.Name != updated.RoomId || room.LocalParticipant?.Identity != updated.Uid)
@@ -164,8 +165,8 @@ public sealed partial class CatRtcEngine
                         s.Role = CatRole.Audience;
                         s.Music.Detach(true);
                     }
-                    // Keep the active WASAPI and codec layout aligned across a token refresh.
-                    updated = updated with { AudioProfile = previous.AudioProfile };
+                    // Select the new publisher layout from the fresh grant. The open WASAPI
+                    // render client keeps its own layout until its next device restart.
                     s.Config = updated;
                     s.Rtp = new();
                     s.NativeReconnect = false;

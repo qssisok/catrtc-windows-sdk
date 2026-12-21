@@ -25,6 +25,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
     private long _leaves;
     private string? _inputId, _outputId;
     private CatAudioProfile? _profile;
+    private bool _preferStereo = true;
 
     public event Action<string, string, int>? OnJoinedRoom;
     public event Action<string>? OnRemoteUserJoined;
@@ -45,7 +46,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
     internal CatRtcEngine(CatGatewayClient? gateway, Func<Action<Exception>, IRoomAudio> devices)
         => (_gateway, _devices) = (gateway, devices);
 
-    private sealed class Session(CatRtcConfig config, Room room)
+    private sealed class Session(CatRtcConfig config, Room room, bool preferStereo)
     {
         internal volatile CatRtcConfig Config = config;
         internal volatile Room Room = room;
@@ -59,7 +60,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
         internal readonly HashSet<string> Peers = new();
         internal readonly RoomMusic Music = new();
         internal IRoomAudio Audio = null!;
-        internal int Channels => Config.AudioProfile == CatAudioProfile.VoiceChat ? 1 : 2;
+        internal RoomChannels Channels => RoomChannels.Select(Config, preferStereo);
         internal bool VoiceMuted => !Sending || Music.VoiceMuted;
         internal volatile CatRole Role = CatRole.Audience;
         internal volatile bool Ready;
@@ -108,7 +109,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                 if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
                     uri.Scheme is not ("ws" or "wss") || uri.UserInfo.Length != 0) continue;
                 if (_disposed || generation != Interlocked.Read(ref _leaves)) break;
-                var s = new Session(cfg, new Room());
+                var s = new Session(cfg, new Room(), _preferStereo);
                 _session = s;
                 try
                 {
@@ -121,7 +122,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                     if (!s.Room.IsConnected || s.Room.Name != cfg.RoomId || s.Room.LocalParticipant?.Identity != cfg.Uid)
                         throw new InvalidOperationException("Room identity mismatch");
                     error = CatErrorCode.AudioDeviceBusy;
-                    s.Audio.Output.Configure(s.Channels, s.Music, () => s.Audio.Route == "headphones",
+                    s.Audio.Output.Configure(s.Channels.Output, s.Music, () => s.Audio.Route == "headphones",
                         () => s.Pump is { Active: true });
                     s.Audio.StartPlayback(_outputId);
                     if (!s.Audio.Playing) throw new InvalidOperationException("No audio output");
@@ -363,8 +364,8 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
             if (s.Published == null || !local.TrackPublications.ContainsKey(s.Published.Sid))
             {
                 await StopAsync(s, true).ConfigureAwait(false);
-                s.Input = new AudioSource(48000, s.Channels, 60);
-                s.Mic = s.Input.CreateTrack(s.Channels == 2 ? "catrtc-music-stereo" : "microphone");
+                s.Input = new AudioSource(48000, s.Channels.Publish, 60);
+                s.Mic = s.Input.CreateTrack(s.Channels.Publish == 2 ? "catrtc-music-stereo" : "microphone");
                 var voice = s.Config.AudioProfile == CatAudioProfile.VoiceChat;
                 var options = new TrackPublishOptions
                 {
@@ -529,13 +530,17 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
         var ct = s.Life.Token;
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
         await SendAsync(s, "join", new CatMediaSample(CatRole.Audience, true, AudioMode: s.Audio.Mode,
-            Route: s.Audio.Route, SampleRateHz: s.Audio.SampleRateHz), ct).ConfigureAwait(false);
+            Route: s.Audio.Route, SampleRateHz: s.Audio.SampleRateHz)
+        {
+            RequestedChannels = s.Channels.Requested,
+            ChannelFallback = s.Channels.Fallback
+        }, ct).ConfigureAwait(false);
         while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
         {
             CatMediaSample sample;
             RemoteAudioTrack[] remote;
             LocalAudioTrack? published;
-            var levels = new List<(string Uid, long Frames, int? Level)>();
+            var levels = new List<(string Uid, long Frames, int? Level, int? Channels)>();
             long intent, subscriptions;
             await _control.WaitAsync(ct).ConfigureAwait(false);
             try
@@ -551,11 +556,12 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                 var raw = s.Audio.TakeCaptureLevel();
                 foreach (var receiver in s.Remote.Values)
                 {
-                    var (frames, level) = receiver.Take();
-                    levels.Add((receiver.Uid, frames, level));
+                    var (frames, level, channels) = receiver.Take();
+                    levels.Add((receiver.Uid, frames, level, channels));
                 }
                 var tracks = levels.GroupBy(x => x.Uid, StringComparer.Ordinal)
-                    .Select(group => s.Audio.Output.TakeUser(group.Key, group.Sum(x => x.Frames), group.Max(x => x.Level)))
+                    .Select(group => s.Audio.Output.TakeUser(group.Key, group.Sum(x => x.Frames), group.Max(x => x.Level))
+                        with { RxChannels = group.Max(x => x.Channels) })
                     .OrderBy(track => track.Uid, StringComparer.Ordinal).ToArray();
                 sample = new CatMediaSample(s.Role, published == null, published == null ? null : meter.AudioLevel,
                     AudioMode: s.Audio.Mode, Input: s.Audio.Input, Route: s.Audio.Route, SampleRateHz: s.Audio.SampleRateHz,
@@ -563,6 +569,9 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                     RenderedFrames: meter.RenderedFrames, RenderedLevel: meter.RenderedLevel,
                     AecEnabled: published != null ? s.Audio.AecEnabled : null)
                 {
+                    RequestedChannels = s.Channels.Requested,
+                    ChannelFallback = s.Channels.Fallback,
+                    PlayoutChannels = s.Audio.PlayoutChannels,
                     CaptureLevel = published != null ? raw : null,
                     RemoteAudio = Array.AsReadOnly(tracks)
                 };
@@ -657,6 +666,13 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
         var s = _session;
         return s != null && Current(s) && s.Config.Uid != uid &&
             s.Audio.Output.Set(uid, muted, volume) && Current(s);
+    }
+
+    public bool SetMusicStereoEnabled(bool enabled)
+    {
+        if (_disposed || _session != null) return false;
+        _preferStereo = enabled;
+        return true;
     }
 
     public bool SetAudioProfile(CatAudioProfile profile)

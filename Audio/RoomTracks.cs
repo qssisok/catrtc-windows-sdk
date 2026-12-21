@@ -72,7 +72,7 @@ internal sealed class RoomReceiver : IDisposable
     private readonly object _gate = new();
     private bool _closed;
     private long _frames;
-    private int? _level;
+    private int? _level, _channels;
     public readonly RemoteAudioTrack Track;
     public readonly RemoteTrackPublication Publication;
     public readonly string Uid;
@@ -102,16 +102,19 @@ internal sealed class RoomReceiver : IDisposable
         lock (_gate)
         {
             if (_closed || Publication.IsMuted) return;
+            _channels = frame.NumChannels is 1 or 2 ? frame.NumChannels : null;
+            _audio.ObserveDecoded(Uid, pcm, frame.NumChannels);
             _frames += frame.SamplesPerChannel;
             _level = Math.Max(_level ?? 0, level);
             if (_audio.Playing) _audio.Output.Push(Publication.Sid, pcm, Uid);
         }
     }
-    public (long Frames, int? Level) Take()
+    public (long Frames, int? Level, int? Channels) Take()
     {
         lock (_gate)
         {
-            var result = (_frames, _level);
+            var result = (_frames, _level, _channels);
+            _channels = null;
             _frames = 0;
             _level = null;
             return result;

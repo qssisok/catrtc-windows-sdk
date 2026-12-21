@@ -120,8 +120,15 @@ bool listening = rtc.EnableInEarMonitoring(true);
 - `PauseAudioMixing()` 暂停，`SetAudioMixingPositionMs(30000)` 跳到第 30 秒，`GetAudioMixingPositionMs()` 获取本轮进度，`ResumeAudioMixing()` 恢复，`StopAudioMixing()` 停止。本地与推流音量独立，范围 0 至 100，默认各 80。已在播放设备或网络队列中的少量样本可能延迟消失。
 - `SetMuteLocalMicIgnoreMusic(true)` 只关人声并清除混响尾音，伴奏继续推送，采集设备仍打开。传 false 恢复人声。若需停止采集和所有上行，等待 `SetMicrophoneMutedAsync(true)`，本地伴奏继续播放。取消授权或下麦后，伴奏和耳返都停止。
 - 人声先做回声处理，再经变声和混响，最后混入伴奏。用 `CatVoiceEffect.Original` 恢复原声，另有 `Bright` 和 `Deep`。混响有 `CatReverb.Off`、`Room`、`Hall`。耳返仅在开麦且 Windows 明确识别耳机时可用，默认关闭，音量范围 0 至 100。返回 false 时请检查设备。仅关闭耳返请传 `EnableInEarMonitoring(false)`。
-- `VoiceChat` 使用单声道。`MusicStereo` 与 `StudioDirect` 的音乐轨名为 `catrtc-music-stereo`，使用 48 kHz 双声道 PCM，单声道麦克风保持居中。音乐档在同一个 PeerConnection 上收发，实际左右分离还取决于 SFU 和对端的 Opus 协商。标准 LiveKit 部署可能收到单声道下混。验收时分别向左右声道送入 700 Hz 和 1900 Hz，并在接收端测量分离度。在已启动本地兼容 SFU 的环境中设置 `CATRTC_REQUIRE_STEREO=1` 运行 `SelfChecks --room-smoke`，远端分离不足会令检查失败。
-- `OnMediaSample` 增加 `BgmState`、`BgmPositionMs`、`BgmLocalVolume`、`BgmPublishVolume`、`BgmPublishing`、`VoiceEffect`、`Reverb`、`EarMonitoring` 和 `TxChannels`。仅关人声时 `Muted` 为 true，人声采集与音量为空，此时仍可能有上行码率。`BgmPublishing` 指本周期实际进入发布轨的非零增益伴奏帧，`TxChannels` 统计本周期送编码器的实际 PCM 声道数。两者均不能证明对端收到的声道数或听感。
+- `OnMediaSample` 增加 `BgmState`、`BgmPositionMs`、`BgmLocalVolume`、`BgmPublishVolume`、`BgmPublishing`、`VoiceEffect`、`Reverb` 和 `EarMonitoring`。仅关人声时 `Muted` 为 true，人声采集与音量为空，此时仍可能有上行码率。`BgmPublishing` 表示本周期有非零增益伴奏帧实际混入发布轨。
+
+### 1.2.0 开发版的声道协商和验收
+
+- `VoiceChat` 固定单声道。`MusicStereo` 与 `StudioDirect` 默认请求 48 kHz 双声道，单声道麦克风保持居中。要节省上行带宽，在 `JoinRoomAudioAsync` 前调用 `rtc.SetMusicStereoEnabled(false)`。下次进房前可传 true 恢复。房间内修改返回 false。
+- 网关通过 `catrtc_config.stereo_supported` 声明本次授权支持双声道。使用 `FetchJoinConfigAsync` 可自动解析，手动创建配置时仅在服务端明确确认后设置 `StereoSupported = true`。双声道发布使用 `catrtc-music-stereo` 轨。能力缺失或为 false 时，上行将左右声道等权下混。音乐档的本地监听和远端订阅仍保留双声道处理。刷新 Token 不改变当前轨，重新取票并建房间连接时按新授权选择声道。
+- `OnMediaSample` 的 `RequestedChannels` 是请求值，`TxChannels` 是本周期编码器实际接收的 PCM 声道数。`ChannelFallback` 为 `server` 表示请求双声道而服务端未声明支持。主动选单声道时无降级原因。无上行帧时不报 `TxChannels`。
+- `RemoteAudio` 按 UID 提供 `RxChannels`，有解码帧才报告实际回调的 PCM 布局。`PlayoutChannels` 根据已收到渲染回调的 WASAPI 输出端点混音格式上报，未知、无设备或超过两声道时省略。双声道回调可能含两路完全相同的数据，设备格式也无法说明扬声器的实际听感。
+- 端到端验收要在远端区分左右声道。测试使用左 700 Hz、右 1900 Hz。启动本地兼容 SFU 后，设置 `CATRTC_REQUIRE_STEREO=1` 运行 `SelfChecks --room-smoke` 校验双向分离度。未设置时测试模拟未声明能力的授权，检查双方下混后仍可听到两种频率。测试使用注入音源和输出，实机外放与耳机仍需单独验收。
 
 ## 水晶球与本地诊断
 

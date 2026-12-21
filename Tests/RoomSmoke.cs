@@ -18,6 +18,8 @@ namespace Keke.CatRTC.Net.Tests;
 /// </summary>
 internal static class RoomSmoke
 {
+    private static bool StereoSfu => Environment.GetEnvironmentVariable("CATRTC_REQUIRE_STEREO") == "1";
+
     private static CatRtcConfig Config(string room, string uid)
     {
         static string B64(byte[] data) =>
@@ -36,7 +38,7 @@ internal static class RoomSmoke
         var mac = HMACSHA256.HashData("secret"u8, Encoding.ASCII.GetBytes(body));
         return new CatRtcConfig("catrtc", room, uid, body + "." + B64(mac), "ws://127.0.0.1:17880",
             AudioProfile: CatAudioProfile.MusicStereo, EncryptionKey: "room-smoke-test-only",
-            EncryptionSalt: "room-smoke-salt");
+            EncryptionSalt: "room-smoke-salt") { StereoSupported = StereoSfu };
     }
 
     public static async Task RunAsync()
@@ -49,6 +51,9 @@ internal static class RoomSmoke
         Check(await a.Engine.JoinRoomAudioAsync(Config(room, a.Uid)).WaitAsync(ct) == 0, "First join");
         Check(await b.Engine.JoinRoomAudioAsync(Config(room, b.Uid)).WaitAsync(ct) == 0, "Second join");
         await VerifyAsync(a, b, null, null, ct);
+        Check(!a.Engine.SetMusicStereoEnabled(false), "cannot change channel layout in room");
+        Check(a.Last is { RequestedChannels: 2, TxChannels: null, PlayoutChannels: null },
+            "audience has no uplink or physical output endpoint");
         Check(a.Engine.PlayBackgroundMusic("no-song") == CatErrorCode.PublishUnauthorized,
             "audience cannot start music");
         await a.TakeSeatAsync(ct);
@@ -130,20 +135,27 @@ internal static class RoomSmoke
             long received = b.Device.SongBlocks, separated = b.Device.StereoBlocks;
             Check(a.Engine.PlayBackgroundMusic(path, -1) == 0, "start music");
             Check(a.Engine.SetMuteLocalMicIgnoreMusic(true) == 0, "voice mute");
-            await UntilAsync(() => a.Last is { BgmPlaying: true, BgmPublishing: true, TxChannels: 2, Muted: true,
-                VoiceEffect: "deep", Reverb: "room", TxKbps: > 0, AudioLevel: null }, ct);
+            await UntilAsync(() => a.Last is { BgmPlaying: true, BgmPublishing: true, Muted: true,
+                VoiceEffect: "deep", Reverb: "room", TxKbps: > 0, AudioLevel: null, RequestedChannels: 2,
+                PlayoutChannels: null } sample && sample.TxChannels == (StereoSfu ? 2 : 1) &&
+                sample.ChannelFallback == (StereoSfu ? null : "server"), ct);
+            await UntilAsync(() => b.Last?.RemoteAudio.SingleOrDefault() is
+                { RxChannels: 2, DecodedFrames: > 0, RenderedFrames: > 0 }, ct);
             await Task.Delay(1500, ct);
             Console.WriteLine($"{a.Uid} to {b.Uid} remote song blocks={b.Device.SongBlocks - received}, " +
                 $"separated L/R blocks={b.Device.StereoBlocks - separated}, " +
                 $"last L/R separation={b.Device.SeparationDb:F1}dB");
             Check(b.Device.SongBlocks - received >= 30, "song received while microphone muted");
-            if (b.Device.StereoBlocks - separated < 30)
+            if (StereoSfu)
             {
-                Console.WriteLine("CHANNEL CHECK: stereo input decoded as a downmix. Check SFU and Opus negotiation.");
-                Check(Environment.GetEnvironmentVariable("CATRTC_REQUIRE_STEREO") != "1",
-                    "song channel isolation over encrypted room");
+                Check(b.Device.StereoBlocks - separated >= 30, "song channel isolation over encrypted room");
+                Console.WriteLine("PASS encrypted stereo channel isolation");
             }
-            else Console.WriteLine("PASS encrypted stereo channel isolation");
+            else
+            {
+                Check(b.Device.StereoBlocks == separated, "legacy gateway must use mono");
+                Console.WriteLine("PASS server fallback to mono, both frequencies present, decoded callback has 2 channels");
+            }
             a.Engine.PauseAudioMixing();
             a.Engine.SetAudioMixingPositionMs(250);
             await UntilAsync(() => a.Last is { BgmState: "paused", BgmPublishing: false,

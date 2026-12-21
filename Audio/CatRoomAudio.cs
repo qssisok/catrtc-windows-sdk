@@ -14,7 +14,7 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
     private volatile WasapiOut? _output;
     private bool _disposed;
     private string? _input, _route;
-    private int? _inputRate, _outputRate;
+    private int? _inputRate, _outputRate, _outputChannels;
     private int _micLevel = -1, _rawLevel = -1;
 
     public bool Capturing => _capture?.CaptureState == CaptureState.Capturing;
@@ -77,7 +77,10 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
             StopPlayback();
             using var device = Endpoint(DataFlow.Render, deviceId);
             using var info = device.AudioClient;
-            _outputRate = info.MixFormat.SampleRate;
+            var format = info.MixFormat;
+            _outputRate = format.SampleRate;
+            _outputChannels = format.Channels is 1 or 2 ? format.Channels : null;
+            HadRenderCallback = false;
             _route = FormFactor(device);
             try
             {
@@ -211,6 +214,8 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
 
     /// <summary>True if WASAPI requested output in the last completed TakeMeters interval.</summary>
     public bool HadRenderCallback { get; private set; }
+    // Report the actual shared endpoint, not the WaveProvider buffer fed into the Windows mixer.
+    public int? PlayoutChannels => Playing && HadRenderCallback ? _outputChannels : null;
 
     /// <summary>Peaks of block RMS levels (0..100) since the last read. Null means no samples.
     /// Count mixed frames consumed by WASAPI, excluding underrun padding and local mute.</summary>

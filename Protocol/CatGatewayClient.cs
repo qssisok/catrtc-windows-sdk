@@ -202,6 +202,7 @@ public sealed class CatGatewayClient : IDisposable
                 {
                     uid = track.Uid,
                     decoded_frames = track.DecodedFrames,
+                    rx_channels = track.DecodedFrames > 0 ? track.RxChannels : null,
                     audio_level = track.AudioLevel,
                     muted = track.Muted,
                     volume = track.Volume
@@ -215,7 +216,10 @@ public sealed class CatGatewayClient : IDisposable
             ear_monitoring = sample?.EarMonitoring,
             voice_effect = sample?.VoiceEffect,
             reverb = sample?.Reverb,
+            requested_channels = sample?.RequestedChannels,
             tx_channels = sample?.TxChannels,
+            playout_channels = sample?.PlayoutChannels,
+            channel_fallback = sample?.ChannelFallback,
             rtt_ms = sample?.RttMs,
             jitter_ms = sample?.JitterMs,
             tx_loss_pct = sample?.TxLossPct,
@@ -307,7 +311,11 @@ public sealed class CatGatewayClient : IDisposable
                 BackupWsUrl: CatConfig?.BackupWsUrl,
                 AudioProfile: prof,
                 EncryptionKey: encOn ? Encryption?.Key : null,
-                EncryptionSalt: encOn ? Encryption?.Salt : null) { RouteVersion = RouteVersion };
+                EncryptionSalt: encOn ? Encryption?.Salt : null)
+            {
+                RouteVersion = RouteVersion,
+                StereoSupported = CatConfig?.StereoSupported == true
+            };
         }
     }
 
@@ -316,6 +324,7 @@ public sealed class CatGatewayClient : IDisposable
         [JsonPropertyName("ws_url")] public string? WsUrl { get; set; }
         [JsonPropertyName("backup_ws_url")] public string? BackupWsUrl { get; set; }
         [JsonPropertyName("audio_profile")] public string? AudioProfile { get; set; }
+        [JsonPropertyName("stereo_supported")] public bool? StereoSupported { get; set; }
     }
 
     private sealed class EncDto

@@ -10,6 +10,9 @@ internal interface IRoomAudio : IDisposable
     string? Route { get; }
     string? Mode { get; }
     int? SampleRateHz { get; }
+    int? PlayoutChannels => null;
+    // Only injected test devices implement this synchronous meter. Never retain the frame.
+    void ObserveDecoded(string uid, ReadOnlySpan<short> frame, int channels) { }
     void StartPlayback(string? deviceId = null);
     void StartCapture(Action<short[]> sendFrame, CatAudioProfile profile, string? deviceId = null);
     void StopCapture();

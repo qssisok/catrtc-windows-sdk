@@ -50,6 +50,8 @@ public sealed record CatRtcConfig(
     string? EncryptionSalt = null)
 {
     public long RouteVersion { get; init; }
+    /// <summary>True only when this session's SFU explicitly supports stereo microphone publications.</summary>
+    public bool StereoSupported { get; init; }
 }
 
 public interface ICatRtcEngine : IAsyncDisposable
@@ -69,6 +71,8 @@ public interface ICatRtcEngine : IAsyncDisposable
 
     Task<bool> SetRoleTypeAsync(CatRole role);
     bool SetAudioProfile(CatAudioProfile profile);
+    /// <summary>Music and studio uplink preference. Set before joining, default true.</summary>
+    bool SetMusicStereoEnabled(bool enabled) => false;
 
     void SetMuteLocalAudioStream(bool mute);
     int SetMuteLocalMicIgnoreMusic(bool mute);

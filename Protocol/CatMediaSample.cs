@@ -34,11 +34,18 @@ public sealed record CatMediaSample(
     public bool? EarMonitoring { get; init; }
     public string? VoiceEffect { get; init; }
     public string? Reverb { get; init; }
+    public int? RequestedChannels { get; init; }
     public int? TxChannels { get; init; }
+    public int? PlayoutChannels { get; init; }
+    public string? ChannelFallback { get; init; }
     public int? CaptureLevel { get; init; }
     public IReadOnlyList<CatRemoteAudioSample> RemoteAudio { get; init; } = Array.Empty<CatRemoteAudioSample>();
 }
 
 /// <summary>Decoded PCM per UID plus its local render contribution after gain, before final mix saturation.</summary>
 public sealed record CatRemoteAudioSample(string Uid, long DecodedFrames, int? AudioLevel, bool Muted,
-    int Volume, long RenderedFrames, int? RenderedLevel);
+    int Volume, long RenderedFrames, int? RenderedLevel)
+{
+    /// <summary>Channel count on decoded PCM callbacks. Does not imply distinct left and right content.</summary>
+    public int? RxChannels { get; init; }
+}
