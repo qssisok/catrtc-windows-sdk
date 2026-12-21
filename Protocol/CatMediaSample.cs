@@ -26,6 +26,15 @@ public sealed record CatMediaSample(
     int? RenderedLevel = null,
     long RenderedFrames = 0)
 {
+    public string? BgmState { get; init; }
+    public int? BgmPositionMs { get; init; }
+    public int? BgmLocalVolume { get; init; }
+    public int? BgmPublishVolume { get; init; }
+    public bool? BgmPublishing { get; init; }
+    public bool? EarMonitoring { get; init; }
+    public string? VoiceEffect { get; init; }
+    public string? Reverb { get; init; }
+    public int? TxChannels { get; init; }
     public int? CaptureLevel { get; init; }
     public IReadOnlyList<CatRemoteAudioSample> RemoteAudio { get; init; } = Array.Empty<CatRemoteAudioSample>();
 }

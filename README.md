@@ -99,7 +99,29 @@ bool restored = rtc.SetMuteRemoteAudioStream("1002", false);
 房间使用 **WASAPI 共享模式**，默认输入和输出均按 Windows 的 `Role.Multimedia` 选择。入房前可通过 `EnumerateInputDevices()`、`EnumerateOutputDevices()` 获取活动设备，选择共享模式输入并调用 `SetInputDevice(id, WindowsAudioDriverType.WasapiShared)` 和 `SetOutputDevice(id)`。手动切换设备需先退房。WASAPI 端点中断时 SDK 尝试重新打开播放设备，并检查麦位、用户当前开闭麦选择和发布权后再恢复采集。已指定设备时只尝试同一设备。失败时检查 1002，避免反复自动开麦。
 
 - 在 Windows 隐私设置中允许桌面应用使用麦克风。进房需要有效输出设备，开麦还需要可用输入设备。遇到 `1001` 检查权限，遇到 `1002` 检查设备状态、占用和音频格式。
-- 当前在线麦克风和播放混音使用 48 kHz 单声道 PCM。音质档位影响编码策略，选择 `MusicStereo` 也不会将麦克风变成立体声。**共享外放路径启用 WebRTC 回声消除（AEC）。** 采用实际送往输出端的混音作为参考，处理麦克风时不额外开启自动增益、降噪和高通。耳机、听筒及显式 StudioDirect 直通时旁路。手工创建配置且未指定档位时默认使用 MusicStereo。 蓝牙设备的实际模式和音质取决于系统、驱动和设备。
+- 公开版 1.1.0 的在线麦克风和播放混音使用 48 kHz 单声道 PCM。音质档位影响编码策略，选择 `MusicStereo` 也不会将麦克风变成立体声。**共享外放路径启用 WebRTC 回声消除（AEC）。** 采用实际送往输出端的混音作为参考，处理麦克风时不额外开启自动增益、降噪和高通。耳机、听筒及显式 StudioDirect 直通时旁路。手工创建配置且未指定档位时默认使用 MusicStereo。 蓝牙设备的实际模式和音质取决于系统、驱动和设备。
+
+## 1.2.0 开发版的伴奏与人声处理
+
+上方安装示例仍对应公开版 1.1.0。测试本节时在源码目录执行 `dotnet pack CatRTC.Net.csproj -c Release -o artifacts`，将 `artifacts` 作为项目本地 NuGet 源，引用 `Keke.CatRTC.Net` 1.2.0。进房前选定 `MusicStereo`，完成业务麦位授权和开麦后，再执行下列操作。
+
+~~~csharp
+rtc.AdjustAudioMixingPlayoutVolume(35);
+rtc.AdjustAudioMixingPublishVolume(70);
+int status = await Task.Run(() => rtc.PlayBackgroundMusic("song.wav", loopCount: -1));
+if (status != CatErrorCode.Ok) throw new InvalidOperationException($"伴奏启动失败 {status}");
+rtc.SetVoiceEffect(CatVoiceEffect.Bright);
+rtc.SetReverb(CatReverb.Room);
+rtc.SetInEarMonitoringVolume(30);
+bool listening = rtc.EnableInEarMonitoring(true);
+~~~
+
+- 支持本地 PCM16 WAV 文件，单声道或双声道，8 至 96 kHz，最长 10 分钟。预解码为 48 kHz 双声道，约需 11 MiB/分钟。建议在后台执行文件加载。播放一次传 1，无限循环传 -1。缺失文件、格式或参数错误返回 -2，未进房返回 -1，未成功开麦或发布权失效返回 -5。
+- `PauseAudioMixing()` 暂停，`SetAudioMixingPositionMs(30000)` 跳到第 30 秒，`GetAudioMixingPositionMs()` 获取本轮进度，`ResumeAudioMixing()` 恢复，`StopAudioMixing()` 停止。本地与推流音量独立，范围 0 至 100，默认各 80。已在播放设备或网络队列中的少量样本可能延迟消失。
+- `SetMuteLocalMicIgnoreMusic(true)` 只关人声并清除混响尾音，伴奏继续推送，采集设备仍打开。传 false 恢复人声。若需停止采集和所有上行，等待 `SetMicrophoneMutedAsync(true)`，本地伴奏继续播放。取消授权或下麦后，伴奏和耳返都停止。
+- 人声先做回声处理，再经变声和混响，最后混入伴奏。用 `CatVoiceEffect.Original` 恢复原声，另有 `Bright` 和 `Deep`。混响有 `CatReverb.Off`、`Room`、`Hall`。耳返仅在开麦且 Windows 明确识别耳机时可用，默认关闭，音量范围 0 至 100。返回 false 时请检查设备。仅关闭耳返请传 `EnableInEarMonitoring(false)`。
+- `VoiceChat` 使用单声道。`MusicStereo` 与 `StudioDirect` 的音乐轨名为 `catrtc-music-stereo`，使用 48 kHz 双声道 PCM，单声道麦克风保持居中。实际左右分离还取决于 SFU 和对端的 Opus 协商。标准 LiveKit 部署可能收到单声道下混。验收时分别向左右声道送入 700 Hz 和 1900 Hz，并在接收端测量分离度。在已启动本地兼容 SFU 的环境中设置 `CATRTC_REQUIRE_STEREO=1` 运行 `SelfChecks --room-smoke`，远端分离不足会令检查失败。
+- `OnMediaSample` 增加 `BgmState`、`BgmPositionMs`、`BgmLocalVolume`、`BgmPublishVolume`、`BgmPublishing`、`VoiceEffect`、`Reverb`、`EarMonitoring` 和 `TxChannels`。仅关人声时 `Muted` 为 true，人声采集与音量为空，此时仍可能有上行码率。`BgmPublishing` 指本周期实际进入发布轨的非零增益伴奏帧，`TxChannels` 统计本周期送编码器的实际 PCM 声道数。两者均不能证明对端收到的声道数或听感。
 
 ## 水晶球与本地诊断
 
@@ -125,6 +147,6 @@ Windows x64 自动测试用延迟和反射路径模拟外放回声，分别测�
 
 1. 更新包版本，清理旧发布目录，重新还原并发布。移除手动复制的旧 `catrtc_ffi.dll`，使用 NuGet 提供的 LiveKit 原生运行库。
 2. 改用有效的在线会话配置。需要确认开闭麦结果时，使用具体类型 `CatRtcEngine` 的 `SetMicrophoneMutedAsync`。兼容接口 `SetMuteLocalAudioStream` 不返回异步结果。注入网关后无需重复手工上报。
-3. ASIO、WASAPI 独占、进程内录、伴奏及音效混音仅限独立组件的本地离线处理，未接入在线房间。房间引擎的相关兼容接口可能返回 `CatErrorCode.Unsupported`、`false` 或不执行操作。
+3. 公开版 1.1.0 的 ASIO、WASAPI 独占、进程内录、伴奏及音效混音仅限独立组件的本地离线处理，未接入在线房间。房间引擎的相关兼容接口可能返回 `CatErrorCode.Unsupported`、`false` 或不执行操作。
 
 [三端接入与版本说明](https://qssisok.github.io/catrtc-ios-sdk/) · [提交问题](https://github.com/qssisok/catrtc-windows-sdk/issues)

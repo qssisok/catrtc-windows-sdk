@@ -8,7 +8,7 @@ namespace Keke.CatRTC.Net;
 
 public static class CatErrorCode
 {
-    public const int Ok = 0, EngineUninitialized = -1, Unsupported = -4, PublishUnauthorized = -5;
+    public const int Ok = 0, EngineUninitialized = -1, InvalidArgument = -2, Unsupported = -4, PublishUnauthorized = -5;
     public const int MicPermissionDenied = 1001, AudioDeviceBusy = 1002;
     public const int WsSignalTimeout = 2001, IceMediaFailed = 2002, TokenExpired = 2003;
 }
@@ -57,7 +57,10 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
         internal CatRtpStatistics Rtp = new();
         internal readonly Dictionary<string, RoomReceiver> Remote = new();
         internal readonly HashSet<string> Peers = new();
+        internal readonly RoomMusic Music = new();
         internal IRoomAudio Audio = null!;
+        internal int Channels => Config.AudioProfile == CatAudioProfile.VoiceChat ? 1 : 2;
+        internal bool VoiceMuted => !Sending || Music.VoiceMuted;
         internal volatile CatRole Role = CatRole.Audience;
         internal volatile bool Ready;
         internal long Intent, Subscriptions;
@@ -75,6 +78,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
         {
             Interlocked.Increment(ref Intent);
             Pump?.Block();
+            Music.Detach(true);
         }
     }
 
@@ -117,6 +121,8 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                     if (!s.Room.IsConnected || s.Room.Name != cfg.RoomId || s.Room.LocalParticipant?.Identity != cfg.Uid)
                         throw new InvalidOperationException("Room identity mismatch");
                     error = CatErrorCode.AudioDeviceBusy;
+                    s.Audio.Output.Configure(s.Channels, s.Music, () => s.Audio.Route == "headphones",
+                        () => s.Pump is { Active: true });
                     s.Audio.StartPlayback(_outputId);
                     if (!s.Audio.Playing) throw new InvalidOperationException("No audio output");
                     BindRoom(s);
@@ -285,6 +291,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
         var publication = s.Published;
         var ticket = Interlocked.Increment(ref s.Intent);
         s.Pump?.Block();
+        s.Music.Detach(true);
         if (drop) s.Role = CatRole.Audience;
         _ = Task.Run(async () =>
         {
@@ -336,6 +343,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
             if (!Current(s)) return false;
             if (muted)
             {
+                s.Music.MuteVoice(false);
                 await StopAsync(s, false).ConfigureAwait(false);
                 return true;
             }
@@ -349,13 +357,14 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                 Notify(s, () => OnConnectionFatalError?.Invoke(CatErrorCode.PublishUnauthorized, "seat_not_granted"));
                 return false;
             }
+            if (!recoveryIntent.HasValue) s.Music.MuteVoice(false);
             if (s.Sending) return true;
             if (s.Pump != null) await StopAsync(s, true).ConfigureAwait(false);
             if (s.Published == null || !local.TrackPublications.ContainsKey(s.Published.Sid))
             {
                 await StopAsync(s, true).ConfigureAwait(false);
-                s.Input = new AudioSource(48000, 1, 60);
-                s.Mic = s.Input.CreateTrack("microphone");
+                s.Input = new AudioSource(48000, s.Channels, 60);
+                s.Mic = s.Input.CreateTrack(s.Channels == 2 ? "catrtc-music-stereo" : "microphone");
                 var voice = s.Config.AudioProfile == CatAudioProfile.VoiceChat;
                 var options = new TrackPublishOptions
                 {
@@ -395,7 +404,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
 
     private async Task<bool> StartInputAsync(Session s, Func<bool> canStart)
     {
-        s.Pump = new CapturePump(s.Input!, _ => Fail(s, CatErrorCode.AudioDeviceBusy, "send_failed"));
+        s.Pump = new CapturePump(s.Input!, s.Music, _ => Fail(s, CatErrorCode.AudioDeviceBusy, "send_failed"));
         // Publish the pump first so a concurrent mute either blocks this pump or invalidates the intent.
         if (!canStart()) return false;
         s.Audio.StartCapture(s.Pump.Enqueue, s.Config.AudioProfile, _inputId);
@@ -409,7 +418,11 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
         pump?.Block();
         s.Pump = null;
         try { s.Audio?.StopCapture(); }
-        finally { if (pump != null) await pump.StopAsync().ConfigureAwait(false); }
+        finally
+        {
+            if (pump != null) await pump.StopAsync().ConfigureAwait(false);
+            s.Music.Detach(false);
+        }
     }
 
     private static async Task StopAsync(Session s, bool drop)
@@ -553,13 +566,14 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                     CaptureLevel = published != null ? raw : null,
                     RemoteAudio = Array.AsReadOnly(tracks)
                 };
+                sample = s.Music.Sample(sample);
             }
             finally { _control.Release(); }
 
             try { sample = await s.Rtp.SampleAsync(sample, published, remote, ct).ConfigureAwait(false); }
             catch (Exception) when (!ct.IsCancellationRequested) { Notify(s, () => OnTelemetryError?.Invoke("stats_unavailable")); }
             if (s != _session || !s.Ready || intent != Interlocked.Read(ref s.Intent) ||
-                s.Role != sample.Role || s.Sending == sample.Muted ||
+                s.Role != sample.Role || s.VoiceMuted != sample.Muted ||
                 s.Room.ConnectionState != LiveKit.Proto.ConnectionState.ConnConnected ||
                 subscriptions != Interlocked.Read(ref s.Subscriptions)) continue;
             Notify(s, () =>
@@ -666,18 +680,8 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
         _outputId = deviceId;
     }
 
-    // The legacy local mixer is not connected to the room publication.
-    public int SetMuteLocalMicIgnoreMusic(bool mute) => CatErrorCode.Unsupported;
     public bool StartProcessLoopback(uint targetProcessId, int publishVolume = 80) => false;
     public void StopProcessLoopback() { }
-    public int PlayBackgroundMusic(string filePath, int loopCount = 1) => CatErrorCode.Unsupported;
-    public void PauseAudioMixing() { }
-    public void ResumeAudioMixing() { }
-    public void StopAudioMixing() { }
-    public void AdjustAudioMixingPlayoutVolume(int volume) { }
-    public void AdjustAudioMixingPublishVolume(int volume) { }
-    public int GetAudioMixingPositionMs() => CatErrorCode.Unsupported;
-    public void SetAudioMixingPositionMs(int positionMs) { }
     public bool PlayEffect(string key, string filePath, int loops = 1, int volume = 100) => false;
     public void SetEffectVolume(string key, int volume) { }
     public void StopEffect(string key) { }

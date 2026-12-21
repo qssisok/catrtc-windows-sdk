@@ -292,7 +292,18 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
         private bool _muted, _callback;
         private int? _peak;
         private long _frames;
-        public WaveFormat WaveFormat { get; } = new(48000, 16, 1);
+        public WaveFormat WaveFormat { get; private set; } = new(48000, 16, 1);
+        private RoomMusic? _music;
+        private Func<bool>? _headphones, _sending;
+
+        // Called before WASAPI opens. Hardware can resample the negotiated PCM format.
+        internal void Configure(int channels, RoomMusic music, Func<bool> headphones, Func<bool> sending)
+        {
+            WaveFormat = new WaveFormat(48000, 16, channels);
+            _music = music;
+            _headphones = headphones;
+            _sending = sending;
+        }
 
         public void Push(string id, ReadOnlySpan<short> samples, string? uid = null)
         {
@@ -303,7 +314,7 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
                 var user = For(uid ?? id);
                 if (user.Muted || user.Volume == 0) return;
                 if (!_tracks.TryGetValue(id, out var queue) || queue.User != user)
-                    _tracks[id] = queue = new TrackQueue(user, uid ?? id);
+                    _tracks[id] = queue = new TrackQueue(user, uid ?? id, WaveFormat.Channels);
                 queue.Push(samples);
             }
         }
@@ -364,9 +375,11 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
         public int Read(byte[] buffer, int offset, int count)
         {
             var output = MemoryMarshal.Cast<byte, short>(buffer.AsSpan(offset, count));
-            var rendered = output;
+            int channels = WaveFormat.Channels;
+            if (count % WaveFormat.BlockAlign != 0) throw new ArgumentException("Partial PCM frame.", nameof(count));
             var echo = Echo;
-            Span<int> mix = stackalloc int[FrameLength];
+            Span<int> mix = stackalloc int[FrameLength * channels];
+            Span<short> reference = stackalloc short[FrameLength];
             lock (_tracks)
             {
                 _callback = true;
@@ -376,28 +389,41 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
                     block.Clear();
                     int valid = 0;
                     foreach (var queue in _tracks.Values) valid = Math.Max(valid, queue.AddTo(block));
+                    int local = _music?.Render(block, channels, _headphones!(), _sending!()) ?? 0;
+                    valid = Math.Max(valid, local);
                     for (int i = 0; i < block.Length; ++i)
-                        output[i] = (short)Math.Clamp(block[i], short.MinValue, short.MaxValue);
+                        output[i] = i < local
+                            ? (short)(32768 * CatDualBusMixer.SoftClipSample(block[i] / 32768f))
+                            : (short)Math.Clamp(block[i], short.MinValue, short.MaxValue);
                     if (valid > 0)
                     {
-                        _frames += valid;
+                        _frames += valid / channels;
                         _peak = Math.Max(_peak ?? 0, Level(output[..valid]));
+                    }
+                    // Feed AEC the final speaker signal, including local music and underrun padding.
+                    if (echo != null)
+                    {
+                        if (channels == 1) echo.Render(output[..block.Length]);
+                        else
+                        {
+                            for (int i = 0; i < block.Length / 2; ++i)
+                                reference[i] = (short)((output[2 * i] + output[2 * i + 1]) / 2);
+                            echo.Render(reference[..(block.Length / 2)]);
+                        }
                     }
                     output = output[block.Length..];
                 }
             }
-            // Reference the post-mix, post-mute, saturated signal including zero padding.
-            echo?.Render(rendered);
             return count;
         }
 
         // Each SFU subscription has its own latency bound. Drop oldest audio on overflow.
-        private sealed class TrackQueue(Listener user, string uid)
+        private sealed class TrackQueue(Listener user, string uid, int channels)
         {
             internal readonly Listener User = user;
             internal readonly string Uid = uid;
             internal void Flush() => _size = 0;
-            private readonly short[] _ring = new short[12 * FrameLength];
+            private readonly short[] _ring = new short[12 * FrameLength * channels];
             private int _head, _size;
 
             public void Push(ReadOnlySpan<short> samples)
@@ -424,7 +450,7 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
                     if (++_head == _ring.Length) _head = 0;
                 }
                 _size -= n;
-                User.Frames += n;
+                User.Frames += n / channels;
                 User.Level = Math.Max(User.Level ?? 0, Level(part));
                 return n;
             }

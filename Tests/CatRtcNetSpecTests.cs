@@ -27,6 +27,7 @@ public static class CatRtcNetSpecTests
         VerifyRoomPlayout();
         VerifyUserPlayback();
         VerifyRecoveryRules();
+        MusicTests.Run();
         EchoCancellationTests.Run();
         VerifyRtpCounters();
         await VerifyGatewayAsync().ConfigureAwait(false);
@@ -309,11 +310,19 @@ public static class CatRtcNetSpecTests
             TxKbps: 133.25, RxLossPct: 0, Route: "speaker", SampleRateHz: 48000,
             DecodedFrames: 48000, RenderedLevel: 42, RenderedFrames: 47040)
         {
-            CaptureLevel = 64,
+            CaptureLevel = 64, BgmState = "playing", BgmPlaying = true,
+            BgmPositionMs = 760, BgmLocalVolume = 25, BgmPublishVolume = 50, BgmPublishing = true,
+            VoiceEffect = "deep", Reverb = "hall", EarMonitoring = false, TxChannels = 2,
             RemoteAudio = new[] { new CatRemoteAudioSample("bob", 48000, 42, true, 75, 0, null) }
         };
         await business.ReportTelemetryAsync(session, "stats", sample);
         var body = handler.Body;
+        if (body.GetProperty("bgm_state").GetString() != "playing" || !body.GetProperty("bgm_playing").GetBoolean() ||
+            body.GetProperty("bgm_position_ms").GetInt32() != 760 || body.GetProperty("bgm_local_volume").GetInt32() != 25 ||
+            body.GetProperty("bgm_publish_volume").GetInt32() != 50 || !body.GetProperty("bgm_publishing").GetBoolean() ||
+            body.GetProperty("voice_effect").GetString() != "deep" || body.GetProperty("reverb").GetString() != "hall" ||
+            body.GetProperty("ear_monitoring").GetBoolean() || body.GetProperty("tx_channels").GetInt32() != 2)
+            throw new InvalidOperationException("Music telemetry wire mismatch");
         var remote = body.GetProperty("remote_audio")[0];
         if (renewals != 3 || remote.GetProperty("uid").GetString() != "bob" ||
             remote.GetProperty("decoded_frames").GetInt32() != 48000 ||

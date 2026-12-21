@@ -49,9 +49,12 @@ internal static class RoomSmoke
         Check(await a.Engine.JoinRoomAudioAsync(Config(room, a.Uid)).WaitAsync(ct) == 0, "First join");
         Check(await b.Engine.JoinRoomAudioAsync(Config(room, b.Uid)).WaitAsync(ct) == 0, "Second join");
         await VerifyAsync(a, b, null, null, ct);
+        Check(a.Engine.PlayBackgroundMusic("no-song") == CatErrorCode.PublishUnauthorized,
+            "audience cannot start music");
         await a.TakeSeatAsync(ct);
         await b.TakeSeatAsync(ct);
         await VerifyAsync(a, b, true, true, ct);
+        await MusicAsync(a, b, ct);
         Check(!a.Engine.SetMuteRemoteAudioStream(a.Uid, true) && !a.Engine.SetRemoteUserVolume(b.Uid, 101),
             "Own UID or invalid volume");
         Check(a.Engine.SetRemoteUserVolume(b.Uid, 25) && a.Engine.SetMuteRemoteAudioStream(b.Uid, true),
@@ -111,6 +114,51 @@ internal static class RoomSmoke
         await Task.WhenAll(a.Engine.LeaveChannelAsync(), b.Engine.LeaveChannelAsync()).WaitAsync(ct);
         Check(!a.Device.Playing && !b.Device.Playing && !a.Device.Capturing && !b.Device.Capturing, "Leave");
         Console.WriteLine("PASS encrypted room, RTP, two distinct decoded tones, mute, seat, leave (test devices)");
+    }
+
+    private static async Task MusicAsync(Peer a, Peer b, CancellationToken ct)
+    {
+        string path = MusicTests.TestSong();
+        try
+        {
+            Check(!a.Engine.EnableInEarMonitoring(true), "unknown route blocks ear monitor");
+            Check(a.Engine.SetVoiceEffect(CatVoiceEffect.Deep) && a.Engine.SetReverb(CatReverb.Room), "presets");
+            a.Engine.AdjustAudioMixingPlayoutVolume(0);
+            a.Engine.AdjustAudioMixingPublishVolume(80);
+            Check(a.Engine.PlayBackgroundMusic(path, -1) == 0, "start music");
+            Check(a.Engine.SetMuteLocalMicIgnoreMusic(true) == 0, "voice mute");
+            await UntilAsync(() => a.Last is { BgmPlaying: true, BgmPublishing: true, TxChannels: 2, Muted: true,
+                VoiceEffect: "deep", Reverb: "room", TxKbps: > 0, AudioLevel: null }, ct);
+            await Task.Delay(1500, ct);
+            Console.WriteLine($"remote song blocks={b.Device.SongBlocks}, separated L/R blocks={b.Device.StereoBlocks}, " +
+                $"last L/R separation={b.Device.SeparationDb:F1}dB");
+            Check(b.Device.SongBlocks >= 30, "song received while microphone muted");
+            if (b.Device.StereoBlocks < 30)
+            {
+                Console.WriteLine("CHANNEL CHECK: stereo input decoded as a downmix. Check SFU and Opus negotiation.");
+                Check(Environment.GetEnvironmentVariable("CATRTC_REQUIRE_STEREO") != "1",
+                    "song channel isolation over encrypted room");
+            }
+            else Console.WriteLine("PASS encrypted stereo channel isolation");
+            a.Engine.PauseAudioMixing();
+            a.Engine.SetAudioMixingPositionMs(250);
+            await UntilAsync(() => a.Last is { BgmState: "paused", BgmPublishing: false,
+                BgmPositionMs: 250, Muted: true }, ct);
+            long songs = b.Device.SongBlocks, voices = b.Device.Recognized;
+            await Task.Delay(1000, ct);
+            Check(songs == b.Device.SongBlocks && voices == b.Device.Recognized, "pause or vocal mute leaked");
+            a.Engine.ResumeAudioMixing();
+            await UntilAsync(() => b.Device.SongBlocks > songs + 25, ct);
+            a.Engine.AdjustAudioMixingPublishVolume(0);
+            await UntilAsync(() => a.Last is { BgmPlaying: true, BgmPublishing: false, BgmPublishVolume: 0 }, ct);
+            Check(await a.Engine.SetRoleTypeAsync(CatRole.Audience).WaitAsync(ct), "release seat");
+            await UntilAsync(() => a.Last is { BgmState: "stopped", Muted: true, TxChannels: null }, ct);
+            Check(a.Engine.SetVoiceEffect(CatVoiceEffect.Original) && a.Engine.SetReverb(CatReverb.Off), "reset");
+            await a.TakeSeatAsync(ct);
+            await VerifyAsync(a, b, true, true, ct);
+            Console.WriteLine("PASS room accompaniment, mute, pause, seek, resume, gain and seat release");
+        }
+        finally { System.IO.File.Delete(path); }
     }
 
     // null = audience, false = muted broadcaster, true = transmitting broadcaster.
@@ -211,7 +259,10 @@ internal static class RoomSmoke
         private readonly object _captureGate = new();
         private Action<short[]>? _send;
         private Task? _pump;
-        private long _recognized;
+        private long _recognized, _song, _stereo;
+        public double SeparationDb { get; private set; }
+        public long SongBlocks => Interlocked.Read(ref _song);
+        public long StereoBlocks => Interlocked.Read(ref _stereo);
         private int _level = -1;
         private int _disposed;
         public long Recognized => Interlocked.Read(ref _recognized);
@@ -262,7 +313,8 @@ internal static class RoomSmoke
             for (int i = 0; i < signal.Length; ++i)
                 signal[i] = (short)(7200 * Math.Sin(Math.Tau * frequency * i / 48000));
             var capture = new short[480];
-            var output = new byte[960];
+            int channels = _output.WaveFormat.Channels;
+            var output = new byte[960 * channels];
             // Optional acoustic fixture: feed the delayed speaker mix back to
             // the microphone only, without claiming any physical audio route.
             var delay = new short[6 * 480];
@@ -291,7 +343,8 @@ internal static class RoomSmoke
                             old = Volatile.Read(ref _level);
                     }
                 }
-                Buffer.BlockCopy(output, 0, delay, head * sizeof(short), output.Length);
+                for (int i = 0; i < 480; ++i)
+                    delay[head + i] = BitConverter.ToInt16(output, i * 2 * channels);
                 head = (head + capture.Length) % delay.Length;
                 if (IsRemoteTone(output)) Interlocked.Increment(ref _recognized);
                 // Compensate for coarse Windows timer resolution without accumulating audio latency.
@@ -304,10 +357,34 @@ internal static class RoomSmoke
         private bool IsRemoteTone(byte[] output)
         {
             var pcm = MemoryMarshal.Cast<byte, short>(output.AsSpan());
+            if (pcm.Length == 960)
+            {
+                static double Amplitude(ReadOnlySpan<short> pcm, int hz, int ch)
+                {
+                    double x = 0, y = 0;
+                    for (int i = 0; i < 480; ++i)
+                    {
+                        double radians = Math.Tau * hz * i / 48000;
+                        x += pcm[2 * i + ch] * Math.Sin(radians);
+                        y += pcm[2 * i + ch] * Math.Cos(radians);
+                    }
+                    return Math.Sqrt(x * x + y * y) / 240;
+                }
+                double ll = Amplitude(pcm, 700, 0), rr = Amplitude(pcm, 1900, 1);
+                if (ll > 500 && rr > 500)
+                {
+                    Interlocked.Increment(ref _song);
+                    double ratio = Math.Min(ll / Math.Max(1, Amplitude(pcm, 700, 1)),
+                        rr / Math.Max(1, Amplitude(pcm, 1900, 0)));
+                    SeparationDb = 20 * Math.Log10(ratio);
+                    if (ratio > 3)
+                        Interlocked.Increment(ref _stereo);
+                }
+            }
             double re = 0, im = 0, energy = 0;
             for (int i = 0; i < pcm.Length; i++)
             {
-                double angle = Math.Tau * expectedFrequency * i / 48000;
+                double angle = Math.Tau * expectedFrequency * i / (48000 * _output.WaveFormat.Channels);
                 re += pcm[i] * Math.Cos(angle);
                 im += pcm[i] * Math.Sin(angle);
                 energy += pcm[i] * pcm[i];

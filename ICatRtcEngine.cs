@@ -15,6 +15,9 @@ public enum CatAudioProfile
     StudioDirect  // 48kHz 2ch, 192kbps AUDIO CBR, 声卡机架原声直通(3A与高通滤波全关)
 }
 
+public enum CatVoiceEffect { Original, Bright, Deep }
+public enum CatReverb { Off, Room, Hall }
+
 public enum CatRole
 {
     Broadcaster = 1,
@@ -86,6 +89,11 @@ public interface ICatRtcEngine : IAsyncDisposable
     /// </summary>
     bool StartProcessLoopback(uint targetProcessId, int publishVolume = 80);
     void StopProcessLoopback();
+
+    bool SetVoiceEffect(CatVoiceEffect effect) => false;
+    bool SetReverb(CatReverb reverb) => false;
+    bool EnableInEarMonitoring(bool enabled) => false;
+    bool SetInEarMonitoringVolume(int volume) => false;
 
     // 伴奏混音与小游戏本地音效
     int PlayBackgroundMusic(string filePath, int loopCount = 1);

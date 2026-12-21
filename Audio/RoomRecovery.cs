@@ -156,7 +156,13 @@ public sealed partial class CatRtcEngine
                     ct.ThrowIfCancellationRequested();
                     if (!room.IsConnected || room.Name != updated.RoomId || room.LocalParticipant?.Identity != updated.Uid)
                         throw new InvalidOperationException("Session identity mismatch.");
-                    if (!Allowed(room.LocalParticipant.Permissions)) s.Role = CatRole.Audience;
+                    if (!Allowed(room.LocalParticipant.Permissions))
+                    {
+                        s.Role = CatRole.Audience;
+                        s.Music.Detach(true);
+                    }
+                    // Keep the active WASAPI and codec layout aligned across a token refresh.
+                    updated = updated with { AudioProfile = previous.AudioProfile };
                     s.Config = updated;
                     s.Rtp = new();
                     s.NativeReconnect = false;

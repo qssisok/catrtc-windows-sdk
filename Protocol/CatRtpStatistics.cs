@@ -66,7 +66,8 @@ internal sealed class CatRtpStatistics
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(700);
         var requests = new List<Task<Report>>(subscribed.Length + 1);
-        if (!baseline.Muted && published is { IsMuted: false })
+        // The same track can carry music while its vocal path is muted.
+        if (published is { IsMuted: false })
             requests.Add(ReadAsync(published, true, timeout.Token));
         // The caller filters subscriptions using publication.IsMuted, which is updated on remote events.
         foreach (var track in subscribed)

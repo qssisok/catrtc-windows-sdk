@@ -7,28 +7,31 @@ namespace Keke.CatRTC.Net.Audio;
 internal sealed class CapturePump
 {
     private readonly Channel<short[]> _pool = Channel.CreateBounded<short[]>(8);
-    private readonly Channel<short[]> _ready = Channel.CreateBounded<short[]>(8);
+    private readonly Channel<(short[] Samples, int Epoch)> _ready = Channel.CreateBounded<(short[], int)>(8);
+    private readonly RoomMusic _music;
     private readonly CancellationTokenSource _stop = new();
     private readonly Task _sender;
     private int _active = 1;
     private readonly TaskCompletionSource<bool> _firstFrame = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public Task<bool> FirstFrame => _firstFrame.Task;
 
-    public CapturePump(AudioSource source, Action<Exception> failed)
+    public CapturePump(AudioSource source, RoomMusic music, Action<Exception> failed)
     {
+        _music = music;
         for (int i = 0; i < 8; ++i) _pool.Writer.TryWrite(new short[480]);
         _sender = Task.Run(async () =>
         {
-            var frame = AudioFrame.Create(48000, 1, 480);
+            var frame = AudioFrame.Create(48000, source.NumChannels, 480);
             try
             {
-                await foreach (var data in _ready.Reader.ReadAllAsync(_stop.Token))
+                await foreach (var (data, epoch) in _ready.Reader.ReadAllAsync(_stop.Token))
                 {
                     if (!Active) break;
-                    data.AsSpan().CopyTo(frame.DataMutable);
+                    bool mixed = music.Mix(data, epoch, frame.DataMutable);
                     _pool.Writer.TryWrite(data);
                     if (!Active) break;
                     await source.CaptureFrameAsync(frame).ConfigureAwait(false);
+                    if (Active) music.Accepted(source.NumChannels, mixed);
                 }
             }
             catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
@@ -39,8 +42,9 @@ internal sealed class CapturePump
     public void Enqueue(short[] data)
     {
         if (Volatile.Read(ref _active) == 0 || data.Length != 480 || !_pool.Reader.TryRead(out var copy)) return;
+        int epoch = _music.VoiceEpoch;
         data.CopyTo(copy, 0);
-        if (_ready.Writer.TryWrite(copy)) _firstFrame.TrySetResult(true);
+        if (_ready.Writer.TryWrite((copy, epoch))) _firstFrame.TrySetResult(true);
         else _pool.Writer.TryWrite(copy);
     }
 
@@ -79,7 +83,7 @@ internal sealed class RoomReceiver : IDisposable
         Publication = publication;
         Uid = uid;
         _audio = audio;
-        _stream = new AudioStream(track, 48000, 1, frameSizeMs: 10, capacity: 10);
+        _stream = new AudioStream(track, 48000, (uint)audio.Output.WaveFormat.Channels, frameSizeMs: 10, capacity: 10);
         _ = Task.Run(async () =>
         {
             try
@@ -98,7 +102,7 @@ internal sealed class RoomReceiver : IDisposable
         lock (_gate)
         {
             if (_closed || Publication.IsMuted) return;
-            _frames += pcm.Length;
+            _frames += frame.SamplesPerChannel;
             _level = Math.Max(_level ?? 0, level);
             if (_audio.Playing) _audio.Output.Push(Publication.Sid, pcm, Uid);
         }
