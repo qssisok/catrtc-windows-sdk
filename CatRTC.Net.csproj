@@ -13,7 +13,7 @@
 
     <!-- NuGet Package Publishing Metadata -->
     <PackageId>Keke.CatRTC.Net</PackageId>
-    <Version>1.2.0</Version>
+    <Version>1.3.0</Version>
     <Authors>Keke Audio Team</Authors>
     <Company>Shanghai Bilby Network Technology Co., Ltd.</Company>
     <Product>CatRTC Windows SDK</Product>
@@ -25,6 +25,7 @@
     <RepositoryType>git</RepositoryType>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);1591</NoWarn>
+    <CatRtcNativeDir Condition="'$(CatRtcNativeDir)' == ''">$(MSBuildProjectDirectory)/artifacts/native</CatRtcNativeDir>
   </PropertyGroup>
 
   <ItemGroup>
@@ -38,4 +39,21 @@
     <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
   </ItemGroup>
 
+  <ItemGroup Condition="Exists('$(CatRtcNativeDir)/mac-arm64/build.json')">
+    <None Include="$(CatRtcNativeDir)/mac-arm64/libcatrtc_livekit_ffi.dylib" Pack="true" PackagePath="runtimes/osx-arm64/native/" />
+    <None Include="$(CatRtcNativeDir)/mac-arm64/build.json;$(CatRtcNativeDir)/mac-arm64/THIRD-PARTY-NOTICES.txt" Pack="true" PackagePath="licenses/osx-arm64/" />
+  </ItemGroup>
+
+  <ItemGroup Condition="Exists('$(CatRtcNativeDir)/win-x64/build.json')">
+    <None Include="$(CatRtcNativeDir)/win-x64/catrtc_livekit_ffi.dll" Pack="true" PackagePath="runtimes/win-x64/native/" />
+    <None Include="$(CatRtcNativeDir)/win-x64/build.json;$(CatRtcNativeDir)/win-x64/THIRD-PARTY-NOTICES.txt" Pack="true" PackagePath="licenses/win-x64/" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="NativeAudio/*.rs;NativeAudio/*.py;NativeAudio/*.json" Pack="true" PackagePath="build-spec/" />
+  </ItemGroup>
+  <Target Name="CheckNativePayload" BeforeTargets="GenerateNuspec">
+    <Error Condition="!Exists('$(CatRtcNativeDir)/win-x64/build.json') Or !Exists('$(CatRtcNativeDir)/mac-arm64/build.json')"
+           Text="Prepare both reviewed native payloads before packing. See NativeAudio/prepare.py." />
+  </Target>
 </Project>

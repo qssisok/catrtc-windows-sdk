@@ -30,6 +30,7 @@ public static class CatRtcNetSpecTests
         VerifyRecoveryRules();
         MusicTests.Run();
         EchoCancellationTests.Run();
+        AdaptiveTests.Run();
         VerifyRtpCounters();
         await VerifyGatewayAsync().ConfigureAwait(false);
         await VerifyRejectedJoinAsync().ConfigureAwait(false);
@@ -353,6 +354,7 @@ public static class CatRtcNetSpecTests
             BgmPositionMs = 760, BgmLocalVolume = 25, BgmPublishVolume = 50, BgmPublishing = true,
             VoiceEffect = "deep", Reverb = "hall", EarMonitoring = false, TxChannels = 2,
             RequestedChannels = 2, PlayoutChannels = 1,
+            TxTargetKbps = 96, NetworkState = "strained", NsEnabled = true, ConcealedSamples = 480,
             RemoteAudio = new[] { new CatRemoteAudioSample("bob", 48000, 42, true, 75, 0, null) { RxChannels = 2 } }
         };
         await business.ReportTelemetryAsync(session, "stats", sample);
@@ -363,6 +365,10 @@ public static class CatRtcNetSpecTests
             body.GetProperty("voice_effect").GetString() != "deep" || body.GetProperty("reverb").GetString() != "hall" ||
             body.GetProperty("ear_monitoring").GetBoolean() || body.GetProperty("tx_channels").GetInt32() != 2)
             throw new InvalidOperationException("Music telemetry wire mismatch");
+        if (body.GetProperty("tx_target_kbps").GetInt32() != 96 ||
+            body.GetProperty("network_state").GetString() != "strained" ||
+            !body.GetProperty("ns_enabled").GetBoolean() || body.GetProperty("concealed_samples").GetInt64() != 480)
+            throw new InvalidOperationException("Adaptive telemetry mismatch");
         var remote = body.GetProperty("remote_audio")[0];
         if (body.GetProperty("requested_channels").GetInt32() != 2 ||
             body.GetProperty("playout_channels").GetInt32() != 1 ||
@@ -389,11 +395,14 @@ public static class CatRtcNetSpecTests
         await gateway.ReportTelemetryAsync(session, "stats", sample with
         {
             PlayoutChannels = null, TxChannels = 1, ChannelFallback = "server",
+            TxTargetKbps = null, NetworkState = null, NsEnabled = null, ConcealedSamples = null,
             RemoteAudio = new[] { sample.RemoteAudio[0] with { DecodedFrames = 0 } }
         });
         var mono = handler.Body;
         if (mono.GetProperty("channel_fallback").GetString() != "server" ||
             mono.TryGetProperty("playout_channels", out _) ||
+            mono.TryGetProperty("tx_target_kbps", out _) || mono.TryGetProperty("network_state", out _) ||
+            mono.TryGetProperty("ns_enabled", out _) || mono.TryGetProperty("concealed_samples", out _) ||
             mono.GetProperty("remote_audio")[0].TryGetProperty("rx_channels", out _))
             throw new InvalidOperationException("Unobserved channels should be absent.");
 

@@ -26,6 +26,12 @@ public sealed record CatMediaSample(
     int? RenderedLevel = null,
     long RenderedFrames = 0)
 {
+    public int? TxTargetKbps { get; init; }
+    public string? NetworkState { get; init; }
+    public bool? NsEnabled { get; init; }
+    public long? ConcealedSamples { get; init; }
+    /// <summary>Fresh sender-side RTCP feedback. ICE and receiver measurements never drive the encoder.</summary>
+    public int? UplinkRttMs { get; init; }
     public string? BgmState { get; init; }
     public int? BgmPositionMs { get; init; }
     public int? BgmLocalVolume { get; init; }

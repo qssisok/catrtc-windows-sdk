@@ -5,6 +5,7 @@ on:
     tags: ['v*']
   workflow_dispatch:
 permissions:
+  actions: read
   contents: read
 jobs:
   package:
@@ -18,7 +19,16 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Restore hash-locked native libraries and third-party notices
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python NativeAudio/prepare.py artifacts/native
       - run: dotnet pack CatRTC.Net.csproj -c Release -o artifacts
+      - name: Verify native payloads from the final package
+        run: python NativeAudio/prepare.py "$env:RUNNER_TEMP/verify-native" (Get-Item artifacts/*.nupkg).FullName
       - name: Consume the candidate from a clean NuGet cache
         run: |
           $env:NUGET_PACKAGES = Join-Path $env:RUNNER_TEMP 'test-packages'
@@ -53,6 +63,7 @@ jobs:
             Start-Sleep -Seconds 3
             if ($proc.HasExited) { Get-Content "$dir/server.err"; throw "Server failed" }
             $env:RUST_LOG = 'error'
+            $env:CATRTC_REQUIRE_ADAPTIVE = '1'
             dotnet Tests/bin/Release/net8.0-windows10.0.20348.0/SelfChecks.dll --room-smoke
             if ($LASTEXITCODE) { throw "Media self-check failed" }
           } finally {
@@ -84,5 +95,5 @@ jobs:
           pkg="Keke.CatRTC.Net.${GITHUB_REF_NAME#v}.nupkg"
           test -s "$pkg"
           sha256sum "$pkg" | tee SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" "$pkg" SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag --title "CatRTC Windows $GITHUB_REF_NAME" --notes "Windows x64, .NET 8. WASAPI shared media, encrypted voice rooms, seat controls, per-user volume, mute, route versions and remote telemetry. WebRTC speaker echo cancellation with acoustic simulation and double-talk checks. Tests used injected PCM. See README for integration and hardware checks. Tested artifact from https://github.com/$GITHUB_REPOSITORY/actions/runs/$run_id"
+          gh release create "$GITHUB_REF_NAME" "$pkg" SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag --title "CatRTC Windows $GITHUB_REF_NAME" --notes "Windows x64, .NET 8. WASAPI shared media, encrypted voice rooms, seat controls, per-user volume, mute, route versions and remote telemetry. Adaptive RTCP-driven audio bitrate control, noise suppression and echo cancellation with acoustic simulation and double-talk checks. Tests used injected PCM. See README for integration and hardware checks. Tested artifact from https://github.com/$GITHUB_REPOSITORY/actions/runs/$run_id"
           dotnet nuget push "$pkg" --api-key "$GH_TOKEN" --source "https://nuget.pkg.github.com/$GITHUB_REPOSITORY_OWNER/index.json" --skip-duplicate

@@ -58,6 +58,8 @@ internal static class RoomSmoke
             "audience cannot start music");
         await a.TakeSeatAsync(ct);
         await VerifyAsync(a, b, true, null, ct);
+        if (Environment.GetEnvironmentVariable("CATRTC_REQUIRE_ADAPTIVE") == "1")
+            await CheckSenderAsync(a, b, ct);
         await MusicAsync(a, b, ct, listenerOn: null);
         await b.TakeSeatAsync(ct);
         await VerifyAsync(a, b, true, true, ct);
@@ -121,6 +123,26 @@ internal static class RoomSmoke
         await Task.WhenAll(a.Engine.LeaveChannelAsync(), b.Engine.LeaveChannelAsync()).WaitAsync(ct);
         Check(!a.Device.Playing && !b.Device.Playing && !a.Device.Capturing && !b.Device.Capturing, "Leave");
         Console.WriteLine("PASS encrypted room, RTP, two distinct decoded tones, mute, seat, leave (test devices)");
+    }
+
+    private static async Task CheckSenderAsync(Peer a, Peer b, CancellationToken ct)
+    {
+        // Check genuine RTCP before injecting policy inputs into an isolated controller.
+        // All writes/readbacks use the real native sender of this encrypted publication.
+        await UntilAsync(() => a.Last is { TxTargetKbps: 128, NetworkState: "good", TxKbps: > 0 }, ct);
+        string sid = a.Engine.CurrentAudioPublication ?? throw new InvalidOperationException("No publication");
+        var uplink = new RoomUplink(CatAudioProfile.MusicStereo);
+        var sample = new CatMediaSample(CatRole.Broadcaster, false, TxLossPct: 14);
+        Check(uplink.Apply(sample, sid) is { TxTargetKbps: 64, NetworkState: "poor" }, "downshift");
+        for (int i = 1; i <= 12; ++i)
+        {
+            var state = uplink.Apply(sample with { TxLossPct = 0 }, sid);
+            Check(state.TxTargetKbps == (i < 6 ? 64 : i < 12 ? 96 : 128), "sender recovery");
+        }
+        Check(sid == a.Engine.CurrentAudioPublication && RoomNativeAudio.Bitrate(sid) == 128,
+            "rate changes must keep the original audio publication");
+        await VerifyAsync(a, b, true, null, ct);
+        Console.WriteLine("PASS real RTCP, simulated loss feedback and native sender readback 128/64/96/128");
     }
 
     private static async Task MusicAsync(Peer a, Peer b, CancellationToken ct, bool? listenerOn)

@@ -21,6 +21,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
     private readonly Func<Action<Exception>, IRoomAudio> _devices;
     private readonly CatAudioDeviceManager _catalog = new();
     private volatile Session? _session;
+    internal string? CurrentAudioPublication => _session?.Published?.Sid;
     private volatile bool _disposed;
     private long _leaves;
     private string? _inputId, _outputId;
@@ -56,6 +57,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
         internal readonly CancellationTokenSource Life = new();
         internal readonly CatTokenExpiryMonitor Expiry = new();
         internal CatRtpStatistics Rtp = new();
+        internal RoomUplink? Uplink;
         internal readonly Dictionary<string, RoomReceiver> Remote = new();
         internal readonly HashSet<string> Peers = new();
         internal readonly RoomMusic Music = new();
@@ -370,12 +372,15 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                 var options = new TrackPublishOptions
                 {
                     Source = Source.SourceMicrophone, Dtx = voice, Red = true,
-                    AudioEncoding = new AudioEncodingOptions { MaxBitrate = voice ? 48000u :
-                        s.Config.AudioProfile == CatAudioProfile.StudioDirect ? 192000u : 128000u }
+                    AudioEncoding = new AudioEncodingOptions
+                    {
+                        MaxBitrate = (uint)RoomUplink.Ceiling(s.Config.AudioProfile) * 1000
+                    }
                 };
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(s.Life.Token);
                 deadline.CancelAfter(10000);
                 s.Published = await local.PublishTrackAsync(s.Mic, options, deadline.Token).ConfigureAwait(false);
+                s.Uplink = new RoomUplink(s.Config.AudioProfile);
             }
             if (!Valid() || !Allowed(local.Permissions))
             {
@@ -452,6 +457,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
     private static void ReleaseMic(Session s)
     {
         s.Published = null;
+        s.Uplink = null;
         var mic = s.Mic;
         var source = s.Input;
         s.Mic = null;
@@ -540,6 +546,8 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
             CatMediaSample sample;
             RemoteAudioTrack[] remote;
             LocalAudioTrack? published;
+            RoomUplink? uplink;
+            string? publicationSid;
             var levels = new List<(string Uid, long Frames, int? Level, int? Channels)>();
             long intent, subscriptions;
             await _control.WaitAsync(ct).ConfigureAwait(false);
@@ -550,6 +558,8 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                 subscriptions = Interlocked.Read(ref s.Subscriptions);
                 intent = Interlocked.Read(ref s.Intent);
                 published = s.Sending ? s.Mic : null;
+                uplink = published == null ? null : s.Uplink;
+                publicationSid = published == null ? null : s.Published?.Sid;
                 remote = s.Remote.Values.Where(r => !r.Publication.IsMuted && r.Publication.IsSubscribed)
                     .Select(r => r.Track).ToArray();
                 var meter = s.Audio.TakeMeters();
@@ -572,6 +582,8 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                     RequestedChannels = s.Channels.Requested,
                     ChannelFallback = s.Channels.Fallback,
                     PlayoutChannels = s.Audio.PlayoutChannels,
+                    NsEnabled = published == null || s.Music.VoiceMuted ? null :
+                        s.Config.AudioProfile == CatAudioProfile.StudioDirect ? false : s.Audio.NsEnabled,
                     CaptureLevel = published != null ? raw : null,
                     RemoteAudio = Array.AsReadOnly(tracks)
                 };
@@ -585,6 +597,9 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                 s.Role != sample.Role || s.VoiceMuted != sample.Muted ||
                 s.Room.ConnectionState != LiveKit.Proto.ConnectionState.ConnConnected ||
                 subscriptions != Interlocked.Read(ref s.Subscriptions)) continue;
+            if (uplink != null && ReferenceEquals(s.Uplink, uplink) && publicationSid != null &&
+                s.Published?.Sid == publicationSid && s.Sending)
+                sample = uplink.Apply(sample, publicationSid);
             Notify(s, () =>
             {
                 var speakers = new List<(string Uid, int Volume)>();

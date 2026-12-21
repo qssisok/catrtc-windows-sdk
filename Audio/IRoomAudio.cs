@@ -5,6 +5,7 @@ internal interface IRoomAudio : IDisposable
 {
     bool Capturing { get; }
     bool AecEnabled { get; }
+    bool? NsEnabled => Capturing ? Output.Echo?.SuppressionActive : null;
     bool Playing { get; }
     string? Input { get; }
     string? Route { get; }

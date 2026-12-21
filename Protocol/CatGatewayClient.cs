@@ -231,6 +231,10 @@ public sealed class CatGatewayClient : IDisposable
             sample_rate_hz = sample?.SampleRateHz,
             audio_route = sample?.Route,
             aec_enabled = sample?.AecEnabled,
+            ns_enabled = sample?.NsEnabled,
+            tx_target_kbps = sample?.TxTargetKbps,
+            network_state = sample?.NetworkState,
+            concealed_samples = sample?.ConcealedSamples,
             audio_profile = session.AudioProfile switch
             {
                 CatAudioProfile.VoiceChat => "voice_chat",

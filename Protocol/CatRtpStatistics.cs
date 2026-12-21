@@ -9,22 +9,30 @@ internal sealed class CatRtpStatistics
 {
     private readonly record struct StreamKey(string TrackSid, string Id, uint Ssrc);
     private readonly record struct Counter(
-        long SampledAt, long? RtcTimestamp, ulong? Bytes, ulong? Received, long? Lost);
+        long SampledAt, long? RtcTimestamp, ulong? Bytes, ulong? Received, long? Lost, ulong? Concealed = null);
 
     private sealed class Window
     {
         private Dictionary<StreamKey, Counter> _previous = new();
 
-        public (double? Kbps, double? LossPct) Update(Dictionary<StreamKey, Counter> current)
+        public (double? Kbps, double? LossPct, long? Concealed) Update(Dictionary<StreamKey, Counter> current)
         {
             double? kbps = null;
             double received = 0, lost = 0;
+            long concealed = 0;
+            int known = 0;
             foreach (var (key, now) in current)
             {
                 if (!_previous.TryGetValue(key, out var old)) continue;
                 if (now.RtcTimestamp <= old.RtcTimestamp) continue;
                 var seconds = Stopwatch.GetElapsedTime(old.SampledAt, now.SampledAt).TotalSeconds;
                 if (seconds is <= 0 or >= 5) continue;
+                if (now.Concealed is ulong count && old.Concealed is ulong before &&
+                    count >= before && count - before <= (ulong)(long.MaxValue - concealed))
+                {
+                    concealed += (long)(count - before);
+                    ++known;
+                }
                 if (now.Bytes is ulong bytes && old.Bytes is ulong prevBytes && bytes >= prevBytes)
                     kbps = (kbps ?? 0) + (bytes - prevBytes) * 0.008 / seconds;
                 if (now.Received is ulong packets && old.Received is ulong prevPackets &&
@@ -37,8 +45,35 @@ internal sealed class CatRtpStatistics
             }
             // Subscriptions, mutes and republished SSRCs start a new interval.
             _previous = current;
-            return (kbps, received + lost > 0 ? lost * 100 / (received + lost) : null);
+            return (kbps, received + lost > 0 ? lost * 100 / (received + lost) : null,
+                known > 0 && known == current.Count ? concealed : null);
         }
+    }
+
+    // RTCP updates less frequently than GetStats. Only consume a report once.
+    private StreamKey? _feedbackSource;
+    private ulong? _measurements;
+    private long? _timestamp;
+
+    private bool Fresh(string sid, RtcStats.Types.RemoteInboundRtp report)
+    {
+        var feedback = report.RemoteInbound;
+        ulong? measurements = feedback is { HasRoundTripTimeMeasurements: true, RoundTripTimeMeasurements: > 0 }
+            ? feedback.RoundTripTimeMeasurements : null;
+        long? timestamp = report.Rtc is { HasTimestamp: true } rtc ? rtc.Timestamp : null;
+        var key = new StreamKey(sid, report.Rtc?.Id ?? "", report.Stream.Ssrc);
+        if (_feedbackSource == key)
+        {
+            if (measurements.HasValue && _measurements.HasValue)
+            {
+                if (measurements == _measurements) return false;
+            }
+            else if (timestamp.HasValue && _timestamp.HasValue && timestamp <= _timestamp) return false;
+        }
+        _feedbackSource = key;
+        _measurements = measurements;
+        _timestamp = timestamp;
+        return measurements.HasValue || timestamp.HasValue;
     }
 
     private readonly Window _tx = new(), _rx = new();
@@ -88,9 +123,12 @@ internal sealed class CatRtpStatistics
         var rx = new Dictionary<StreamKey, Counter>();
         int? iceRtt = null, feedbackRtt = null, jitter = null, feedbackJitter = null;
         double? txLoss = null;
+        bool allReceived = true;
 
         foreach (var report in reports)
         {
+            if (!report.Sending && !report.Stats.Any(s => s.InboundRtp is
+                { Rtc: not null, Stream: { Kind: "audio", HasSsrc: true } })) allReceived = false;
             var selected = report.Stats.Select(s => s.Transport?.Transport_?.SelectedCandidatePairId)
                 .Where(id => !string.IsNullOrEmpty(id)).ToHashSet();
             foreach (var s in report.Stats)
@@ -109,7 +147,7 @@ internal sealed class CatRtpStatistics
                     if (s.RemoteInboundRtp is not { Stream.Kind: "audio" } feedback) continue;
                     if (feedback.Received is { HasJitter: true } remote)
                         feedbackJitter = MaxMs(feedbackJitter, remote.Jitter);
-                    if (feedback.RemoteInbound is not { } rtcp) continue;
+                    if (feedback.RemoteInbound is not { } rtcp || !Fresh(report.Sid, feedback)) continue;
                     if (rtcp.HasRoundTripTime) feedbackRtt = MaxMs(feedbackRtt, rtcp.RoundTripTime);
                     if (rtcp.HasFractionLost && rtcp.FractionLost is >= 0 and <= 1)
                         txLoss = Math.Max(txLoss ?? 0, rtcp.FractionLost * 100);
@@ -122,7 +160,8 @@ internal sealed class CatRtpStatistics
                         inbound.HasTimestamp ? inbound.Timestamp : null,
                         data.Inbound?.HasBytesReceived == true ? data.Inbound.BytesReceived : null,
                         recv?.HasPacketsReceived == true ? recv.PacketsReceived : null,
-                        recv?.HasPacketsLost == true ? recv.PacketsLost : null);
+                        recv?.HasPacketsLost == true ? recv.PacketsLost : null,
+                        data.Inbound?.HasConcealedSamples == true ? data.Inbound.ConcealedSamples : null);
                 }
             }
         }
@@ -133,6 +172,8 @@ internal sealed class CatRtpStatistics
         {
             TxKbps = upload.Kbps, RxKbps = download.Kbps,
             TxLossPct = txLoss, RxLossPct = download.LossPct,
+            UplinkRttMs = feedbackRtt,
+            ConcealedSamples = allReceived ? download.Concealed : null,
             RttMs = iceRtt ?? feedbackRtt, JitterMs = jitter ?? feedbackJitter
         };
     }

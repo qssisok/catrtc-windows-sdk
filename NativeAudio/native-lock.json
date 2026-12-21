@@ -1,0 +1,12 @@
+{
+  "run": 50736651288,
+  "commit": "847e0ddd1f99f85dd7d7943a9c88f62588513025",
+  "sha256": {
+    "mac-arm64/THIRD-PARTY-NOTICES.txt": "8c911c95fa68ee0eedfb24237b23328661b668a87a798c516810ea71610e5640",
+    "mac-arm64/build.json": "5c9b0bdbf48c5f8552f2f44566f5117d30ab3ca415515f3452d97c334bf76421",
+    "mac-arm64/libcatrtc_livekit_ffi.dylib": "900440a0e6a89b25d3d5a70375f8e9fdfde8ed5faf6d3dfa8d3b1b8d9611bf3d",
+    "win-x64/THIRD-PARTY-NOTICES.txt": "64227be7fa45ec6c1de82c10704e17749ec07b9a38f80452e69060a2ec1cba7a",
+    "win-x64/build.json": "18d4e3ad4df8db67068a25d4b1e348d64f908a2678d79642c64675a7ad8252e9",
+    "win-x64/catrtc_livekit_ffi.dll": "f01c1174de33d12701685fe434559cad4b359d50f9ecf624de349b92a39d6dc0"
+  }
+}

@@ -118,7 +118,7 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
                 var capture = new WasapiCapture(device, true, 20);
                 _capture = capture;
                 capture.WaveFormat = new WaveFormat(48000, 16, 1);
-                var echo = RoomEchoCanceller.ShouldEnable(profile, _route) ? new RoomEchoCanceller() : null;
+                var echo = RoomEchoCanceller.Create(profile, _route, _playout.WaveFormat.Channels);
                 _playout.Echo = echo;
                 capture.RecordingStopped += DeviceStopped;
                 capture.DataAvailable += (_, data) =>
@@ -408,7 +408,7 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
                     // Feed AEC the final speaker signal, including local music and underrun padding.
                     if (echo != null)
                     {
-                        if (channels == 1) echo.Render(output[..block.Length]);
+                        if (channels == echo.RenderChannels) echo.Render(output[..block.Length]);
                         else
                         {
                             for (int i = 0; i < block.Length / 2; ++i)
