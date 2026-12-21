@@ -122,6 +122,31 @@ internal static class RoomSmoke
         Check(await a.Engine.SetMicrophoneMutedAsync(false).WaitAsync(ct), "Explicit unmute after recovery");
         await VerifyAsync(a, b, true, true, ct);
         Console.WriteLine("PASS explicit mute during capture recovery persists");
+        // No device-stopped event. The clock claims to be running but PCM callbacks freeze.
+        string? beforeStall = a.Engine.CurrentAudioPublication;
+        a.Restored = false;
+        a.Device.FreezeCapture = true;
+        await UntilAsync(() => a.Restored && !a.Device.FreezeCapture, ct);
+        await VerifyAsync(a, b, true, true, ct);
+        a.Restored = false;
+        a.Device.FreezePlayout = true;
+        await UntilAsync(() => a.Restored && !a.Device.FreezePlayout, ct);
+        await VerifyAsync(a, b, true, true, ct);
+        Check(beforeStall != null && beforeStall == a.Engine.CurrentAudioPublication, "watchdog changed publication");
+        Console.WriteLine("PASS frozen capture and playout callbacks recovered without republishing");
+        a.Restored = false;
+        a.Device.StopCapture();
+        a.DeviceStopped!(new InvalidOperationException("interrupted before voice-only mute"));
+        Check(a.Engine.SetMuteLocalMicIgnoreMusic(true) == 0, "voice mute during suspension");
+        Check(a.Engine.SetMuteLocalMicIgnoreMusic(false) == CatErrorCode.PublishUnauthorized,
+            "reject voice unmute while suspended");
+        await UntilAsync(() => a.Restored && a.Last is { Muted: true, TxKbps: > 0 }, ct);
+        long heard = b.Device.Recognized;
+        await Task.Delay(1000, ct);
+        Check(heard == b.Device.Recognized, "suspended voice mute leaked");
+        Check(a.Engine.SetMuteLocalMicIgnoreMusic(false) == 0, "explicit voice unmute");
+        await VerifyAsync(a, b, true, true, ct);
+        Console.WriteLine("PASS voice-only mute during suspended capture retained after recovery");
         foreach (var (sender, listener) in new[] { (a, b), (b, a) })
         {
             Check(await sender.Engine.SetMicrophoneMutedAsync(true).WaitAsync(ct), "Mute");
@@ -161,6 +186,18 @@ internal static class RoomSmoke
             var state = uplink.Apply(sample with { TxLossPct = 0 }, sid);
             Check(state.TxTargetKbps == (i < 6 ? 64 : i < 12 ? 96 : 128), "sender recovery");
         }
+        var pressure = sample with { TxLossPct = null, TxKbps = 100, TxRetransmitKbps = 20 };
+        Check(uplink.Apply(pressure, sid).TxTargetKbps == 128 && uplink.Apply(pressure, sid).TxTargetKbps == 96,
+            "native sender pressure protection");
+        pressure = pressure with { TxRetransmitKbps = 30 };
+        Check(uplink.Apply(pressure, sid).TxTargetKbps == 96 && uplink.Apply(pressure, sid).TxTargetKbps == 64,
+            "native sender sustained high overhead");
+        for (int i = 1; i <= 12; ++i)
+        {
+            var state = uplink.Apply(pressure with { TxRetransmitKbps = 0, TxLossPct = 0 }, sid);
+            Check(state.TxTargetKbps == (i < 6 ? 64 : i < 12 ? 96 : 128), "native sender pressure recovery");
+        }
+        Console.WriteLine("PASS simulated sender repair costs and native readback 128/96/64/96/128");
         Check(sid == a.Engine.CurrentAudioPublication && RoomNativeAudio.Bitrate(sid) == 128,
             "rate changes must keep the original audio publication");
         await VerifyAsync(a, b, true, null, ct);
@@ -341,13 +378,19 @@ internal static class RoomSmoke
         public string? Mode => null;
         public int? SampleRateHz => null;
 
-        public void StartPlayback(string? deviceId = null) => _pump ??= Task.Run(PumpAsync);
+        internal volatile bool FreezeCapture, FreezePlayout;
+        public void StartPlayback(string? deviceId = null)
+        {
+            FreezePlayout = false;
+            _pump ??= Task.Run(PumpAsync);
+        }
         public void StartCapture(Action<short[]> sendFrame, CatAudioProfile profile, string? deviceId = null)
         {
             lock (_captureGate)
             {
                 if (echoCancellation && RoomEchoCanceller.ShouldEnable(profile, "speaker"))
                     _output.Echo = new RoomEchoCanceller();
+                FreezeCapture = false;
                 _send = sendFrame;
             }
         }
@@ -389,10 +432,11 @@ internal static class RoomSmoke
             long due = 0;
             while (!_stop.IsCancellationRequested)
             {
-                _output.Read(output, 0, output.Length);
+                if (!FreezePlayout) _output.Read(output, 0, output.Length);
+                else Array.Clear(output);
                 lock (_captureGate)
                 {
-                    if (_send is { } push)
+                    if (!FreezeCapture && _send is { } push)
                     {
                         for (int i = 0; i < capture.Length; ++i)
                         {

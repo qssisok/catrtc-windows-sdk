@@ -69,6 +69,13 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
         internal volatile CatRole Role = CatRole.Audience;
         internal volatile bool Ready;
         internal long Intent, Subscriptions;
+        // A recovery ticket is committed only after a successful explicit open.
+        // Advancing Intent invalidates it before any asynchronous shutdown work.
+        internal long OpenIntent = -1;
+        internal bool WantsCapture(long ticket) => ticket == Interlocked.Read(ref OpenIntent) &&
+            ticket == Interlocked.Read(ref Intent) && Role == CatRole.Broadcaster;
+        internal bool Migrating => Volatile.Read(ref Rejoining) != 0;
+        internal Task WatchingAudio = Task.CompletedTask;
         internal readonly object CallbackGate = new();
         internal Task Callbacks = Task.CompletedTask;
         internal volatile CapturePump? Pump;
@@ -139,6 +146,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                     joined = s;
                     Schedule(s);
                     s.Reporting = Task.Run(() => ReportAsync(s));
+                    s.WatchingAudio = Task.Run(() => WatchAudioAsync(s));
                     if (_gateway != null) s.WatchingRoute = Task.Run(() => WatchRouteAsync(s));
                     break;
                 }
@@ -246,18 +254,17 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
         room.Reconnecting += (_, _) =>
         {
             if (!Active()) return;
-            if (Volatile.Read(ref s.Rejoining) != 0 || Interlocked.Exchange(ref s.NativeRetry, 1) != 0) return;
+            if (s.Migrating || Interlocked.Exchange(ref s.NativeRetry, 1) == 1) return;
+            s.Pump?.Block();
+            _ = Task.Run(() => SuspendAudioAsync(s, room));
             Notify(s, () => OnRecoveryStateChanged?.Invoke(CatRecoveryState.Reconnecting));
         };
         room.Reconnected += (_, _) =>
         {
             if (!Active()) return;
-            if (Interlocked.Exchange(ref s.NativeRetry, 0) == 0 || Volatile.Read(ref s.Rejoining) != 0) return;
-            s.Call.Recovered();
-            if (s.Pump != null && (!Allowed(room.LocalParticipant?.Permissions) || !s.Sending))
-                Revoke(s, true);
+            if (s.Migrating || Interlocked.CompareExchange(ref s.NativeRetry, 2, 1) != 1) return;
             Sync();
-            Notify(s, () => OnRecoveryStateChanged?.Invoke(CatRecoveryState.Reconnected));
+            _ = Task.Run(() => ResumeRoomAsync(s, room));
         };
         Sync();
     }
@@ -342,12 +349,13 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
     private async Task<bool> SetMutedAsync(Session? s, bool muted, long? recoveryIntent = null)
     {
         if (s == null || !Current(s)) return false;
-        if (!muted && !recoveryIntent.HasValue && Volatile.Read(ref s.Rejoining) != 0) return false;
+        if (!muted && !recoveryIntent.HasValue && (s.Migrating || s.NativeReconnect)) return false;
         // Restoration must never supersede a newer explicit mute or seat release.
         var ticket = recoveryIntent ?? Interlocked.Increment(ref s.Intent);
         if (muted) s.Pump?.Block();
         bool Valid() => _session == s && ticket == Interlocked.Read(ref s.Intent) &&
-            s.Ready && !s.Life.IsCancellationRequested && s.Role == CatRole.Broadcaster;
+            s.Ready && !s.Life.IsCancellationRequested && s.Role == CatRole.Broadcaster &&
+            !s.NativeReconnect && (recoveryIntent.HasValue || !s.Migrating) && s.Room.IsConnected;
         await _control.WaitAsync().ConfigureAwait(false);
         try
         {
@@ -358,7 +366,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                 await StopAsync(s, false).ConfigureAwait(false);
                 return true;
             }
-            if (!Valid() || (!recoveryIntent.HasValue && Volatile.Read(ref s.Rejoining) != 0)) return false;
+            if (!Valid()) return false;
             var local = s.Room.LocalParticipant!;
             for (int i = 0; i < 40 && Valid() && !Allowed(local.Permissions); i++)
                 await Task.Delay(75, s.Life.Token).ConfigureAwait(false);
@@ -369,7 +377,11 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                 return false;
             }
             if (!recoveryIntent.HasValue) s.Music.MuteVoice(false);
-            if (s.Sending) return true;
+            if (s.Sending)
+            {
+                Interlocked.Exchange(ref s.OpenIntent, ticket);
+                return true;
+            }
             if (s.Pump != null) await StopAsync(s, true).ConfigureAwait(false);
             if (s.Published == null || !local.TrackPublications.ContainsKey(s.Published.Sid))
             {
@@ -402,6 +414,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                 await StopAsync(s, true).ConfigureAwait(false);
                 return false;
             }
+            Interlocked.Exchange(ref s.OpenIntent, ticket);
             return true;
         }
         catch (Exception ex)
@@ -582,7 +595,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
             try
             {
                 if (s != _session || !s.Ready) return;
-                if (Volatile.Read(ref s.Rejoining) != 0 ||
+                if (s.Migrating || s.NativeReconnect ||
                     s.Room.ConnectionState != LiveKit.Proto.ConnectionState.ConnConnected) continue;
                 sampledRoom = s.Room;
                 rtp = s.Rtp;
@@ -670,7 +683,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
         }
         try
         {
-            try { await Task.WhenAll(s.Reporting, s.WatchingRoute).ConfigureAwait(false); }
+            try { await Task.WhenAll(s.Reporting, s.WatchingRoute, s.WatchingAudio).ConfigureAwait(false); }
             catch (OperationCanceledException) { }
             catch (Exception) { failed = true; }
             try { await StopAsync(s, false).ConfigureAwait(false); }

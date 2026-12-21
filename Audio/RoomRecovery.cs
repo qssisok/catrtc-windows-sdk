@@ -1,5 +1,6 @@
 using System.Text;
 using Keke.CatRTC.Net.Protocol;
+using Keke.CatRTC.Net.Audio;
 using LiveKit.Rtc;
 using DisconnectReason = LiveKit.Proto.DisconnectReason;
 
@@ -24,63 +25,133 @@ public sealed partial class CatRtcEngine
         return opts;
     }
 
+    // Watch actual PCM callback progress. Digital silence and silent render
+    // padding both count. A scheduler pause or a new endpoint resets the baseline.
+    private async Task WatchAudioAsync(Session s)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(500));
+        long last = 0, rendered = 0, captured = 0;
+        int noRender = 0, noCapture = 0;
+        CapturePump? previous = null;
+        while (await timer.WaitForNextTickAsync(s.Life.Token).ConfigureAwait(false))
+        {
+            if (!Current(s)) return;
+            long now = Environment.TickCount64;
+            var pump = s.Pump;
+            long output = s.Audio.Output.Callbacks, input = pump?.Callbacks ?? 0;
+            bool check = now - last is >= 300 and < 1000 && Volatile.Read(ref s.RepairingDevice) == 0 &&
+                         !s.Migrating && !s.NativeReconnect;
+            noRender = check && output == rendered ? noRender + 1 : 0;
+            noCapture = check && pump is { Active: true } && ReferenceEquals(previous, pump) &&
+                input == captured && s.WantsCapture(Interlocked.Read(ref s.Intent)) ? noCapture + 1 : 0;
+            (last, rendered, captured, previous) = (now, output, input, pump);
+            if (noRender >= 2 || noCapture >= 2)
+            {
+                RepairDevice(s, noRender >= 2);
+                noRender = noCapture = 0;
+            }
+        }
+    }
+
+    private static async Task PauseInputAsync(Session s)
+    {
+        if (s.Pump == null) return;
+        await StopInputAsync(s).ConfigureAwait(false);
+        s.Input?.ClearQueue();
+    }
+
+    private async Task SuspendAudioAsync(Session s, Room room)
+    {
+        await _control.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (Current(s) && ReferenceEquals(room, s.Room) && s.NativeReconnect)
+                await PauseInputAsync(s).ConfigureAwait(false);
+        }
+        catch (Exception) { if (Current(s)) Fail(s, CatErrorCode.AudioDeviceBusy, "capture_suspend_failed"); }
+        finally { _control.Release(); }
+    }
+
+    // The caller owns _control. Recheck intent and publication after waiting for PCM.
+    private async Task RestoreInputAsync(Session s, long intent, bool reconnect)
+    {
+        bool CanResume() => Current(s) && s.WantsCapture(intent) && !s.Migrating &&
+            Volatile.Read(ref s.NativeRetry) == (reconnect ? 2 : 0) &&
+            s.Room.IsConnected && Allowed(s.Room.LocalParticipant?.Permissions) &&
+            s.Mic is { IsMuted: false } && s.Input != null && s.Published is { IsMuted: false } pub &&
+            ReferenceEquals(s.Room.LocalParticipant?.GetTrackPublication(pub.Sid), pub);
+        if (!CanResume() || s.Pump != null) return;
+        bool started = await StartInputAsync(s, CanResume).ConfigureAwait(false);
+        if (!started || !CanResume() || !s.Sending)
+        {
+            await PauseInputAsync(s).ConfigureAwait(false);
+            if (CanResume()) throw new InvalidOperationException("Capture did not resume.");
+        }
+    }
+
+    private async Task ResumeRoomAsync(Session s, Room room)
+    {
+        await _control.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            bool Pending() => Current(s) && ReferenceEquals(room, s.Room) && !s.Migrating &&
+                Volatile.Read(ref s.NativeRetry) == 2;
+            if (!Pending()) return;
+            await PauseInputAsync(s).ConfigureAwait(false);
+            long ticket = Interlocked.Read(ref s.Intent);
+            await RestoreInputAsync(s, ticket, true).ConfigureAwait(false);
+            if (!Pending() || Interlocked.CompareExchange(ref s.NativeRetry, 0, 2) != 2) return;
+            if (s.WantsCapture(ticket) && !s.Sending) Revoke(s, true);
+            s.Call.Recovered();
+            Notify(s, () => OnRecoveryStateChanged?.Invoke(CatRecoveryState.Reconnected));
+        }
+        catch (Exception) { if (Current(s)) Fail(s, CatErrorCode.AudioDeviceBusy, "capture_resume_failed"); }
+        finally { _control.Release(); }
+    }
+
     // Do not switch a pinned microphone to a different physical input on failure.
-    // Explicit mute, seat release, permission loss and leave invalidate the recovery ticket.
-    private void RepairDevice(Session s)
+    private void RepairDevice(Session s, bool restartPlayback = false)
     {
         if (!Current(s) || Interlocked.Exchange(ref s.RepairingDevice, 1) != 0) return;
         long intent = Interlocked.Read(ref s.Intent);
-        bool resume = s.Pump is { Active: true };
         s.Pump?.Block();
         Notify(s, () => OnRecoveryStateChanged?.Invoke(CatRecoveryState.RebuildingDevice));
         _ = Task.Run(async () =>
         {
             try
             {
+                var ct = s.Life.Token;
                 for (int attempt = 0; attempt < 5; ++attempt)
                 {
-                    await Task.Delay(150 << attempt, s.Life.Token).ConfigureAwait(false);
-                    await _control.WaitAsync(s.Life.Token).ConfigureAwait(false);
+                    await Task.Delay(150 << attempt, ct).ConfigureAwait(false);
+                    await _control.WaitAsync(ct).ConfigureAwait(false);
                     try
                     {
                         if (!Current(s)) return;
-                        // A stopped WASAPI endpoint is local, not a mute request. Toggling a
-                        // published track here could deliver its async TrackMuted event after
-                        // capture resumed, revoking the new pump. Keep the SFU publication intact.
-                        if (attempt == 0 && s.Pump is { Active: false })
+                        // Keep the published track. A late mute event from a toggled
+                        // publication could revoke the recovered capture pump.
+                        if (s.Pump is { Active: false }) await PauseInputAsync(s).ConfigureAwait(false);
+                        long previous = s.Audio.Output.Callbacks;
+                        if (restartPlayback || !s.Audio.Playing) s.Audio.StartPlayback(_outputId);
+                        for (int i = 0; i < 25 && s.Audio.Playing && previous == s.Audio.Output.Callbacks; ++i)
+                            await Task.Delay(20, ct).ConfigureAwait(false);
+                        if (!s.Audio.Playing || previous == s.Audio.Output.Callbacks)
                         {
-                            await StopInputAsync(s).ConfigureAwait(false);
-                            s.Input?.ClearQueue();
+                            restartPlayback = true;
+                            continue;
                         }
-                        if (!s.Audio.Playing) s.Audio.StartPlayback(_outputId);
-                        if (s.Audio.Playing) break;
+                        await RestoreInputAsync(s, intent, false).ConfigureAwait(false);
+                        Notify(s, () => OnRecoveryStateChanged?.Invoke(CatRecoveryState.DeviceRestored));
+                        return;
                     }
-                    catch (Exception) when (attempt < 4 && !s.Audio.Playing) { }
+                    catch (Exception) when (attempt < 4 && !ct.IsCancellationRequested)
+                    {
+                        if (s.Pump is { Active: true } && s.WantsCapture(intent))
+                            await PauseInputAsync(s).ConfigureAwait(false);
+                    }
                     finally { _control.Release(); }
                 }
-                if (!s.Audio.Playing) throw new InvalidOperationException("Playback unavailable.");
-                await _control.WaitAsync(s.Life.Token).ConfigureAwait(false);
-                try
-                {
-                    if (!Current(s)) return;
-                    bool CanResume() => intent == Interlocked.Read(ref s.Intent) &&
-                        s.Role == CatRole.Broadcaster && s.Room.IsConnected &&
-                        Allowed(s.Room.LocalParticipant?.Permissions) &&
-                        s.Mic is { IsMuted: false } && s.Input != null &&
-                        s.Published is { IsMuted: false } pub &&
-                        ReferenceEquals(s.Room.LocalParticipant?.GetTrackPublication(pub.Sid), pub);
-                    if (resume && s.Pump == null && CanResume())
-                    {
-                        bool started = await StartInputAsync(s, CanResume).ConfigureAwait(false);
-                        if (!started || !CanResume() || !s.Sending)
-                        {
-                            await StopInputAsync(s).ConfigureAwait(false);
-                            if (CanResume()) throw new InvalidOperationException("Capture did not resume.");
-                        }
-                    }
-                }
-                finally { _control.Release(); }
-                Notify(s, () => OnRecoveryStateChanged?.Invoke(CatRecoveryState.DeviceRestored));
+                throw new InvalidOperationException("Audio endpoint unavailable.");
             }
             catch (OperationCanceledException) when (s.Life.IsCancellationRequested) { }
             catch (Exception) { if (Current(s)) Fail(s, CatErrorCode.AudioDeviceBusy, "device_restart_failed"); }
@@ -128,7 +199,7 @@ public sealed partial class CatRtcEngine
         }
         var previous = s.Config;
         long intent = Interlocked.Read(ref s.Intent);
-        bool resume = s.Pump is { Active: true };
+        bool resume = s.WantsCapture(intent);
         s.Pump?.Block();
         if (!s.NativeReconnect)
             Notify(s, () => OnRecoveryStateChanged?.Invoke(CatRecoveryState.Reconnecting));
@@ -140,6 +211,14 @@ public sealed partial class CatRtcEngine
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(s.Life.Token);
                 timeout.CancelAfter(TimeSpan.FromSeconds(30));
                 var ct = timeout.Token;
+                // Cut old queued microphone data before waiting for the replacement lease.
+                await _control.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    if (!Current(s) || !ReferenceEquals(expected, s.Room)) return;
+                    await PauseInputAsync(s).ConfigureAwait(false);
+                }
+                finally { _control.Release(); }
                 CatRtcConfig updated;
                 for (int attempt = 0; ; ++attempt)
                 {
@@ -214,14 +293,18 @@ public sealed partial class CatRtcEngine
                 if (resume && Current(s) && s.Role == CatRole.Broadcaster && intent == Interlocked.Read(ref s.Intent))
                     await SetMutedAsync(s, false, intent).ConfigureAwait(false);
                 if (Current(s) && !s.Room.IsConnected) throw new InvalidOperationException("Room recovery interrupted.");
-                Notify(s, () => OnRecoveryStateChanged?.Invoke(CatRecoveryState.Reconnected));
             }
-            catch (Exception) { if (Current(s)) Fail(s, CatErrorCode.IceMediaFailed, "room_recovery_failed"); }
+            catch (Exception)
+            {
+                if (Current(s)) Fail(s, CatErrorCode.IceMediaFailed, "room_recovery_failed");
+                return;
+            }
             finally
             {
                 try { next?.Dispose(); } catch (Exception) { }
                 Volatile.Write(ref s.Rejoining, 0);
             }
+            Notify(s, () => OnRecoveryStateChanged?.Invoke(CatRecoveryState.Reconnected));
         });
     }
 }

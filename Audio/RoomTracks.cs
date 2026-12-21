@@ -12,6 +12,8 @@ internal sealed class CapturePump
     private readonly CancellationTokenSource _stop = new();
     private readonly Task _sender;
     private int _active = 1;
+    private long _callbacks;
+    internal long Callbacks => Interlocked.Read(ref _callbacks);
     private readonly TaskCompletionSource<bool> _firstFrame = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public Task<bool> FirstFrame => _firstFrame.Task;
 
@@ -41,7 +43,9 @@ internal sealed class CapturePump
 
     public void Enqueue(short[] data)
     {
-        if (Volatile.Read(ref _active) == 0 || data.Length != 480 || !_pool.Reader.TryRead(out var copy)) return;
+        if (!Active || data.Length != 480) return;
+        Interlocked.Increment(ref _callbacks);
+        if (!_pool.Reader.TryRead(out var copy)) return;
         int epoch = _music.VoiceEpoch;
         data.CopyTo(copy, 0);
         if (_ready.Writer.TryWrite((copy, epoch))) _firstFrame.TrySetResult(true);

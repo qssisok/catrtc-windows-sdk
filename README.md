@@ -1,6 +1,6 @@
 # CatRTC Windows SDK
 
-**Keke.CatRTC.Net 1.5.0 · .NET 8 · Windows x64**
+**Keke.CatRTC.Net 1.6.0 · .NET 8 · Windows x64**
 
 在 Windows 桌面应用中加入 CatRTC 语聊房，收听远端音轨，获得麦位授权后发布麦克风音频。与 Android、iOS 同房时，各端使用同一房间 ID、同一服务商和一致的房间加密配置，每个终端使用独立的 UID 和短期 Token。
 
@@ -11,7 +11,7 @@
 ~~~powershell
 if (!(Test-Path .\nuget.config)) { dotnet new nugetconfig }
 dotnet nuget add source https://qssisok.github.io/catrtc-ios-sdk/nuget/index.json --name CatRTC --configfile .\nuget.config
-dotnet add package Keke.CatRTC.Net --version 1.5.0
+dotnet add package Keke.CatRTC.Net --version 1.6.0
 ~~~
 
 NuGet 会还原 Livekit.Rtc.Dotnet 0.1.8 和 NAudio、NAudio.Wasapi、NAudio.Asio 2.2.1。部署时保留 `dotnet publish -c Release -r win-x64` 的完整输出，包括 `livekit_ffi.dll`、`catrtc_livekit_ffi.dll` 和 `catrtc_rnnoise.dll`。也可从 [GitHub Releases](https://github.com/qssisok/catrtc-windows-sdk/releases) 下载对应版本的 nupkg，按 SHA256SUMS 校验后加入本地 NuGet 源。
@@ -99,13 +99,13 @@ bool restored = rtc.SetMuteRemoteAudioStream("1002", false);
 - 网关每次取票、查询路由、上报连接失败时都会调用 `BusinessTicketProvider`，通过 HTTPS 发送短期业务票。水晶球使用 RTC 票据。开发联调的 `developmentSeat` 只在未配置业务票的隔离网关生效。
 - 监听 `OnRecoveryStateChanged` 区分重连和设备恢复。网络故障优先使用 LiveKit 原生重连。连接超时、信令断开、媒体失败等明确的临时断连在配置网关后会尝试重新取票，限时 30 秒。离房、踢出或重复身份不触发重入。房间或发言权限变更后不能依靠旧的开麦指令恢复。
 - `PreferredRegion` 在签票请求中对应 `preferred_region`，已存在的房间仍沿用网关绑定。可从 `CatRtcConfig.Region` 和 `NodeId` 查看签票结果，旧网关返回空值。请勿在客户端拼接节点地址。
-- 成功遥测返回 `data.rejoin_required=true`，或者原生重连期间网关确认同房有新版 CatRTC 路由时，引擎合并并发请求，向原网关重新取票。仅接受当前用户、当前房间且满足版本要求的授权。自动恢复沿用通话标识和首次测量，重新检查麦位权限，保留闭麦和下麦操作。收到 `Reconnected` 后再尝试新的开麦操作。重新建连可能短时中断语音。旧网关未返回迁移指令时仍支持断线恢复。
+- 成功遥测返回 `data.rejoin_required=true`，或者原生重连期间网关确认同房有新版 CatRTC 路由时，引擎合并并发请求，向原网关重新取票。仅接受当前用户、当前房间且满足版本要求的授权。自动恢复沿用通话标识和首次测量，重新检查麦位权限，保留闭麦和下麦操作。原生失联和换票期间停止采集、丢弃本地发送队列。恢复时仅重新打开此前已成功开麦、且当前仍有授权及开麦意愿的会话。重连中可闭麦或下麦。只需关闭人声时调用 `SetMuteLocalMicIgnoreMusic(true)`，这项选择也会跨设备重建和自动重连保留。收到 `Reconnected` 后再尝试新的开麦操作。重新建连可能短时中断语音。旧网关未返回迁移指令时仍支持断线恢复。
 - `ReportFallbackAsync(config, errorCode, detail)` 附带当前路由版本。订阅 `OnRoomRouteChanged` 后，每 10 秒检查新路由。网关已标识媒体节点时，同服务商迁移由引擎自动处理。原生重连期间每 2 秒检查一次。需要宿主处理的更高版本路由通过事件通知，再由宿主调用 `FetchRouteAsync(uid, roomId)` 核对房间和 `FetchJoinConfigAsync` 获取新配置。请求超时不触发自行选点。
 - 双引擎宿主使用 `CatRtcDualEngineRouter` 依次调用 `JoinRoomAsync`、`HotSwitchProviderAsync` 和 `LeaveRoomAsync`。只在网关确认更新的 `RouteVersion` 时更换引擎。将切换后的有效麦位和用户闭麦选择传给路由器。重复通知不会反复重进，过期或跨房间的切换返回 `-1`。另一服务商的适配由宿主提供。
 
 ## 媒体音与设备
 
-房间使用 **WASAPI 共享模式**，默认输入和输出均按 Windows 的 `Role.Multimedia` 选择。入房前可通过 `EnumerateInputDevices()`、`EnumerateOutputDevices()` 获取活动设备，选择共享模式输入并调用 `SetInputDevice(id, WindowsAudioDriverType.WasapiShared)` 和 `SetOutputDevice(id)`。手动切换设备需先退房。WASAPI 端点中断时 SDK 尝试重新打开播放设备，并检查麦位、用户当前开闭麦选择和发布权后再恢复采集。已指定设备时只尝试同一设备。失败时检查 1002，避免反复自动开麦。
+房间使用 **WASAPI 共享模式**，默认输入和输出均按 Windows 的 `Role.Multimedia` 选择。入房前可通过 `EnumerateInputDevices()`、`EnumerateOutputDevices()` 获取活动设备，选择共享模式输入并调用 `SetInputDevice(id, WindowsAudioDriverType.WasapiShared)` 和 `SetOutputDevice(id)`。手动切换设备需先退房。WASAPI 端点中断时 SDK 尝试重新打开播放设备，并检查麦位、用户当前开闭麦选择和发布权后再恢复采集。已指定设备时只尝试同一设备。即使设备没有报告异常，SDK 也会检查采集和播放回调是否推进。两个连续的半秒观察窗没有回调时尝试重建。数字静音和播放补零均算作正常回调。调度明显迟到时重新观察。恢复事件确认了设备回调，实际硬件听感仍需现场验证。失败时检查 1002，避免反复自动开麦。
 
 - 在 Windows 隐私设置中允许桌面应用使用麦克风。进房需要有效输出设备，开麦还需要可用输入设备。遇到 `1001` 检查权限，遇到 `1002` 检查设备状态、占用和音频格式。
 - 房间内以 48 kHz PCM 处理人声和伴奏，本机的共享端点格式取决于设备。手工创建配置时默认使用 `MusicStereo`。需要覆盖网关档位时，在进房前调用 `rtc.SetAudioProfile(CatAudioProfile.MusicStereo)`。
@@ -113,7 +113,11 @@ bool restored = rtc.SetMuteRemoteAudioStream("1002", false);
 
 ## 弱网与恢复
 
-上麦后自动使用新鲜的发送端 RTCP 反馈。上行丢包达到 3% 或上行往返时延达到 250 ms，连续两次从正常转为受限。丢包达到 10% 或时延达到 500 ms，立即转为较差。每累计六次连续健康反馈恢复一档。重复或缺失反馈不推进计数。调整作用于当前 RTP 发送器，不重发轨道，不改变声道或音频设备。采集仍以 48 kHz 处理。
+上麦后自动使用新鲜的发送端 RTCP 反馈。上行丢包达到 3% 或上行往返时延达到 250 ms，连续两次从正常转为受限。丢包达到 10% 或时延达到 500 ms，立即转为较差。
+
+从 1.6.0 起，即使重传成功使 RTCP 显示零丢包，引擎也会评估本地发送成本。只有同一发送源相邻统计的发送速率至少 16 kbps、重传字节增量有效时，才计算 `TxRetransmitKbps / TxKbps`。连续两窗均达到 18% 时最多使用受限档，均达到 25% 时最多使用较差档。单次尖峰不触发此保护。恢复时需要连续六个新鲜健康的上行 RTCP 窗，每次升一档。重传保护生效后，在有重传测量的窗口中占比还需低于 8%，直到恢复正常档。缺少重传观测时沿用 RTCP 规则。单独收到重传观测可以降档，不能升档。接收方的补偿、丢包或 ICE 往返时延都不会触发上行调档。
+
+调整作用于当前 RTP 发送器，不重发轨道，不改变声道或音频设备。采集仍以 48 kHz 处理。
 
 | 音质档位 | 正常 good | 受限 strained | 较差 poor |
 | --- | ---: | ---: | ---: |
@@ -129,7 +133,7 @@ bool restored = rtc.SetMuteRemoteAudioStream("1002", false);
 - 本周期补偿达到 1,440 个样本。
 - 收到的音轨需要请求重传，且本周期补偿达到 480 个样本。
 
-下限请求不代表实测延迟。实际值请用接收方的缓冲指标核对。服务端的重传预算需在兼容媒体节点启用。客户端保留基于发送方 RTCP 的调档规则，不因重传再次强制降档。评估带宽时，`TxKbps` 已包含 RTP 负载重传，不能再加 `TxRetransmitKbps`。
+下限请求不代表实测延迟。实际值请用接收方的缓冲指标核对。服务端的重传预算需在兼容媒体节点启用。服务端重传预算与客户端编码目标分别生效。评估带宽时，`TxKbps` 已包含 RTP 负载重传，不能再加 `TxRetransmitKbps`。
 
 在 Windows x64 宿主中先初始化 CatRTC，避免提前调用 LiveKit 原生方法或为其注册其他 DLL 解析器。SDK 使用独立文件名的扩展运行库。未能加载扩展时沿用上游运行库和初始档位，不上报未经读回的码率。此时 NetEq 仍运行，额外的缓冲下限和扩展网络指标不可用。如果网络状态变化但缺少目标，请检查发布目录、进程架构与加载顺序。
 
@@ -205,6 +209,6 @@ Windows x64 自动测试用延迟和反射路径模拟外放回声，分别测�
 
 ## 从源码构建
 
-在仓库根目录使用 Python 3.12 运行 `python NativeAudio/prepare.py artifacts/native Keke.CatRTC.Net.1.5.0.nupkg`，从已下载的版本包恢复原生库并校验 SHA-256。省略最后一个参数时使用已认证的 GitHub CLI 下载锁定的构建产物，过期后改从对应 Release 恢复。再执行 `dotnet pack CatRTC.Net.csproj -c Release -o artifacts`。
+在仓库根目录使用 Python 3.12 运行 `python NativeAudio/prepare.py artifacts/native Keke.CatRTC.Net.1.6.0.nupkg`，从已下载的版本包恢复原生库并校验 SHA-256。省略最后一个参数时使用已认证的 GitHub CLI 下载锁定的构建产物，过期后改从对应 Release 恢复。再执行 `dotnet pack CatRTC.Net.csproj -c Release -o artifacts`。
 
 [原生构建流程](.github/workflows/native-audio.yml) 固定了上游 LiveKit 提交、Rust 工具链、WebRTC 压缩包和 [Xiph RNNoise v0.1](https://github.com/xiph/rnnoise/tree/v0.1) 源码校验值。模型编译在独立的本地库内，无需运行时下载。`NativeAudio/` 包含修改源码、构建和校验脚本。NuGet 的 `build-spec/` 和 `licenses/` 包含对应代码、构建信息和第三方许可。`osx-arm64` 运行库仅供相同 .NET 媒体核心联调，Windows 端点仍须在 Windows 上验证。

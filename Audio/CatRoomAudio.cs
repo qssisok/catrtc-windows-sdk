@@ -295,6 +295,8 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
         }
         internal volatile RoomEchoCanceller? Echo;
         private bool _muted, _callback;
+        private long _callbacks;
+        internal long Callbacks => Interlocked.Read(ref _callbacks);
         private int? _peak;
         private long _frames;
         public WaveFormat WaveFormat { get; private set; } = new(48000, 16, 1);
@@ -419,6 +421,7 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
                     output = output[block.Length..];
                 }
             }
+            if (count > 0) Interlocked.Increment(ref _callbacks);
             return count;
         }
 

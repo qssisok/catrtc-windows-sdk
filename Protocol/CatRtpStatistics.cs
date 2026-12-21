@@ -55,7 +55,11 @@ internal sealed class CatRtpStatistics
                 if (now.RtcTimestamp <= old.RtcTimestamp) continue;
                 var seconds = Stopwatch.GetElapsedTime(old.SampledAt, now.SampledAt).TotalSeconds;
                 if (seconds is <= 0 or >= 5) continue;
-                if (now.Retransmitted is ulong total && old.Retransmitted is ulong previous && total >= previous)
+                // A payload counter reset, source change or partial aggregate must not
+                // turn old repair bytes into fresh congestion on another stream.
+                if (sameSet && now.Retransmitted is ulong total && old.Retransmitted is ulong previous &&
+                    total >= previous && now.Bytes is ulong sentNow && old.Bytes is ulong sentBefore &&
+                    sentNow >= sentBefore && total - previous <= sentNow - sentBefore)
                 {
                     retransmissions += (total - previous) * .008 / seconds;
                     ++haveRetransmissions;

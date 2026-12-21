@@ -29,6 +29,7 @@ internal static class AdaptiveTests
             Require(cap.Target == ceiling && cap.Observe(10, null) == "poor", "Recovery and severe loss");
         }
 
+        CheckPressure();
         CheckReceiver();
         var stats = new CatRtpStatistics();
         CatMediaSample Read(int tick, ulong? concealed, ulong number)
@@ -58,6 +59,46 @@ internal static class AdaptiveTests
         Require(Read(4, 0, 3).ConcealedSamples == null && Read(5, null, 4).ConcealedSamples == null &&
             Read(6, 1000, 5).ConcealedSamples == null, "Counter reset or missing");
         Console.WriteLine("PASS fresh uplink feedback, hysteresis, all profiles and loss concealment counters");
+    }
+
+    private static void CheckPressure()
+    {
+        foreach (var profile in Enum.GetValues<CatAudioProfile>())
+        {
+            var control = new RoomUplink(profile);
+            int full = control.Target;
+            Require(control.Observe(null, null, 15.99, 8) == null &&
+                control.Observe(null, null, 32, 32.1) == null &&
+                control.Observe(null, null, double.PositiveInfinity, 8) == null &&
+                control.Observe(null, null, 32, -1) == null &&
+                control.Observe(null, null, 16, double.NaN) == null, "Invalid send window");
+            control.Observe(0, 25, 100, 25);
+            control.Observe(0, 25, 100, null);
+            Require(control.Observe(0, 25, 100, 18) == "good", "missing data breaks pressure streak");
+            Require(control.Observe(null, null, 100, 25) == "strained" && control.Target == full * 3 / 4,
+                "two warning windows without waiting for another receiver report");
+            Require(control.Observe(0, 12, 16, 4) == "poor" && control.Target == full / 2,
+                "repairs consume bandwidth with no residual loss");
+            for (int i = 0; i < 10; ++i)
+            {
+                control.Observe(0, 30, 100, 8);
+                control.Observe(null, null, 100, 0);
+            }
+            for (int i = 0; i < 5; ++i) control.Observe(0, null, 100, 7.99);
+            Require(control.Target == full / 2, "recovery requires fresh RTCP and low repair share");
+            Require(control.Observe(0, 30, 100, 1) == "strained", "recover by one tier");
+            for (int i = 0; i < 6; ++i) control.Observe(0, 30, 100, 12);
+            Require(control.Target == full * 3 / 4, "protection remains until full quality");
+            for (int i = 0; i < 6; ++i) control.Observe(0, 30);
+            Require(control.Target == full, "no retransmit measurement retains RTCP recovery");
+            control.Observe(14, null);
+            for (int i = 0; i < 6; ++i) control.Observe(0, 30, 100, 12);
+            Require(control.Target == full * 3 / 4, "normal RTCP recovery after protection cleared");
+            var receiverOnly = new CatMediaSample(CatRole.Broadcaster, false, RxLossPct: 80, RttMs: 700)
+                { ConcealedSamples = 24000, RxNackCount = 100 };
+            Require(control.Apply(receiverOnly, "").NetworkState == null, "downlink must not drive uplink");
+        }
+        Console.WriteLine("PASS sender-only pressure, RTCP recovery, low-rate and missing counters");
     }
 
     private static void CheckReceiver()

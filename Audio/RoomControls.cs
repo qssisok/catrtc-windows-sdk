@@ -12,7 +12,11 @@ public sealed partial class CatRtcEngine
     public int SetMuteLocalMicIgnoreMusic(bool mute)
     {
         if (Connected is not { } s) return CatErrorCode.EngineUninitialized;
-        if (!CanMix(s)) return CatErrorCode.PublishUnauthorized;
+        // Accept a stricter voice-only mute while capture is suspended. Never
+        // let an unmute during recovery override it on the next endpoint.
+        if ((!mute && (s.NativeReconnect || s.Migrating)) ||
+            (!CanMix(s) && !(mute && s.WantsCapture(Interlocked.Read(ref s.Intent)))))
+            return CatErrorCode.PublishUnauthorized;
         s.Music.MuteVoice(mute);
         return CatErrorCode.Ok;
     }
