@@ -54,6 +54,9 @@ public sealed record CatRtcConfig(
     public bool StereoSupported { get; init; }
     public string? Region { get; init; }
     public string? NodeId { get; init; }
+    public string? AppId { get; init; }
+    public string? MediaRoomId { get; init; }
+    internal string SignalRoom => MediaRoomId ?? RoomId;
 }
 
 public interface ICatRtcEngine : IAsyncDisposable

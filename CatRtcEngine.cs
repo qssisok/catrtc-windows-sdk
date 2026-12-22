@@ -94,18 +94,46 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
         }
     }
 
+    /// <summary>Use the application-bound gateway and its host ticket provider.</summary>
+    public async Task<int> JoinRoomAsync(string roomId, CancellationToken ct = default)
+    {
+        if (_gateway?.AppId == null) return CatErrorCode.EngineUninitialized;
+        var generation = Interlocked.Read(ref _leaves);
+        var config = await _gateway.FetchJoinConfigAsync(roomId, ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        return await JoinAsync(config, false, generation).ConfigureAwait(false);
+    }
+
+    /// <summary>Request a fresh bearer without changing the room, route or user's microphone state.</summary>
+    public async Task<bool> RenewTokenAsync(CancellationToken ct = default)
+    {
+        var s = _session;
+        if (_gateway?.AppId == null || s?.Ready != true || s.Migrating) return false;
+        var previous = s.Config;
+        var next = await _gateway.FetchJoinConfigAsync(previous.RoomId, ct).ConfigureAwait(false);
+        lock (s.Expiry)
+        {
+            if (s != _session || !s.Ready || s.Migrating || previous != s.Config ||
+                !Matches(previous, next) || previous.RouteVersion != next.RouteVersion) return false;
+            s.Config = previous with { Token = next.Token };
+            Schedule(s);
+            return true;
+        }
+    }
+
     public Task<int> JoinRoomAudioAsync(CatRtcConfig config) => JoinAsync(config, false);
     public Task<int> JoinAudioAsync(CatRtcConfig config) => JoinAsync(config, true);
 
-    private async Task<int> JoinAsync(CatRtcConfig cfg, bool speak)
+    private async Task<int> JoinAsync(CatRtcConfig cfg, bool speak, long? startedGeneration = null)
     {
-        var generation = Interlocked.Read(ref _leaves);
+        var generation = startedGeneration ?? Interlocked.Read(ref _leaves);
+        if (_gateway != null && !_gateway.Owns(cfg)) return CatErrorCode.TokenExpired;
         if (cfg.Provider != "catrtc" || string.IsNullOrWhiteSpace(cfg.Uid) ||
             string.IsNullOrWhiteSpace(cfg.RoomId) || string.IsNullOrWhiteSpace(cfg.WsUrl) ||
             (cfg.EncryptionKey != null || cfg.EncryptionSalt != null) &&
             (string.IsNullOrWhiteSpace(cfg.EncryptionKey) || string.IsNullOrWhiteSpace(cfg.EncryptionSalt)))
             return CatErrorCode.EngineUninitialized;
-        if (!CatTokenExpiryMonitor.IsForSession(cfg.Token, cfg.Uid, cfg.RoomId)) return CatErrorCode.TokenExpired;
+        if (!CatTokenExpiryMonitor.IsForSession(cfg.Token, cfg.Uid, cfg.RoomId, cfg.AppId, cfg.MediaRoomId)) return CatErrorCode.TokenExpired;
         await _control.WaitAsync().ConfigureAwait(false);
         long started = Environment.TickCount64;
         Session? joined = null;
@@ -131,7 +159,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(s.Life.Token);
                     timeout.CancelAfter(18000);
                     await s.Room.ConnectAsync(url!, cfg.Token, opts, timeout.Token).ConfigureAwait(false);
-                    if (!s.Room.IsConnected || s.Room.Name != cfg.RoomId || s.Room.LocalParticipant?.Identity != cfg.Uid)
+                    if (!s.Room.IsConnected || s.Room.Name != cfg.SignalRoom || s.Room.LocalParticipant?.Identity != cfg.Uid)
                         throw new InvalidOperationException("Room identity mismatch");
                     call.Connected();
                     error = CatErrorCode.AudioDeviceBusy;
@@ -500,7 +528,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
     {
         var s = _session;
         if (s?.Ready != true) return;
-        if (!CatTokenExpiryMonitor.IsForSession(token, s.Config.Uid, s.Config.RoomId))
+        if (!CatTokenExpiryMonitor.IsForSession(token, s.Config.Uid, s.Config.RoomId, s.Config.AppId, s.Config.MediaRoomId))
             throw new ArgumentException("Expected a current token for this room and identity.", nameof(token));
         lock (s.Expiry)
         {

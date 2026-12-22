@@ -50,6 +50,35 @@ public sealed class CatGatewayClient : IDisposable
         };
     }
 
+    public string? AppId { get; }
+    public string? UserId { get; }
+    private readonly Func<string, string, CancellationToken, Task<string>>? _appProvider;
+    private readonly bool _development;
+
+    /// <summary>Bind a gateway to one application and one user. The host supplies short-lived
+    /// room tickets issued by its server. Never include an AppSecret in the client.</summary>
+    public CatGatewayClient(Uri baseUri, string appId, string uid,
+        Func<string, string, CancellationToken, Task<string>> tokenProvider,
+        bool allowInsecureDevelopment = false, HttpClient? httpClient = null) : this(baseUri, httpClient)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(appId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(uid);
+        ArgumentNullException.ThrowIfNull(tokenProvider);
+        if (appId.Length is < 8 or > 32 || !appId.All(char.IsAsciiLetterOrDigit) ||
+            uid.Any(char.IsControl) || uid.Trim() != uid)
+            throw new ArgumentException("Invalid CatRTC app or user identity.");
+        if (!allowInsecureDevelopment && baseUri.Scheme != "https")
+            throw new ArgumentException("Use HTTPS for the application gateway.", nameof(baseUri));
+        (AppId, UserId, _appProvider, _development) = (appId, uid, tokenProvider, allowInsecureDevelopment);
+    }
+
+    internal bool Owns(CatRtcConfig session) => session.AppId == AppId &&
+        (AppId == null || UserId == session.Uid && !string.IsNullOrWhiteSpace(session.MediaRoomId));
+
+    /// <summary>Exchange the current business ticket for this room. Repeat before expiry.</summary>
+    public Task<CatRtcConfig> FetchJoinConfigAsync(string roomId, CancellationToken ct = default) =>
+        FetchJoinConfigAsync(UserId ?? throw new InvalidOperationException("Bind an app and user first."), roomId, ct: ct);
+
     /// <summary>Request a fresh business ticket for each token, fallback and route query.
     /// The room JWT is used exclusively for media and telemetry.</summary>
     public Func<CancellationToken, Task<string>>? BusinessTicketProvider { get; init; }
@@ -73,13 +102,15 @@ public sealed class CatGatewayClient : IDisposable
         }
     }
 
-    private async Task AuthorizeAsync(HttpRequestMessage req, CancellationToken ct)
+    private async Task AuthorizeAsync(HttpRequestMessage req, string roomId, CancellationToken ct)
     {
-        if (BusinessTicketProvider == null) return;
-        if (_baseUri.Scheme != "https" && !_baseUri.IsLoopback)
+        if (_appProvider == null && BusinessTicketProvider == null) return;
+        if (!_development && _baseUri.Scheme != "https" && !_baseUri.IsLoopback)
             throw new InvalidOperationException("Business tickets require an HTTPS endpoint.");
-        string ticket = await BusinessTicketProvider(ct).ConfigureAwait(false);
-        if (string.IsNullOrWhiteSpace(ticket) || ticket.Any(char.IsWhiteSpace))
+        string ticket = _appProvider == null
+            ? await BusinessTicketProvider!(ct).ConfigureAwait(false)
+            : await _appProvider(UserId!, roomId, ct).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(ticket) || ticket.Any(c => c is < '!' or > '~'))
             throw new InvalidOperationException("Business ticket unavailable.");
         req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ticket);
     }
@@ -88,11 +119,11 @@ public sealed class CatGatewayClient : IDisposable
     {
         using var req = Request($"v2/rtc/route?room_id={Uri.EscapeDataString(roomId)}", uid, roomId);
         req.Method = HttpMethod.Get;
-        await AuthorizeAsync(req, ct).ConfigureAwait(false);
+        await AuthorizeAsync(req, roomId, ct).ConfigureAwait(false);
         using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
         var result = await resp.Content.ReadFromJsonAsync<GatewayEnvelope<RouteDto>>(cancellationToken: ct).ConfigureAwait(false);
-        if (result?.Code != 0 || result.Data is not { } route || route.RoomId != roomId ||
+        if (result?.Code != 0 || result.Data is not { } route || route.RoomId != roomId || route.AppId != AppId ||
             route.RouteVersion < 0 || route.Provider is not ("catrtc" or "agora"))
             throw new InvalidOperationException("Invalid room route.");
         return new CatRoomRoute(roomId, route.Provider, route.RouteVersion);
@@ -102,7 +133,9 @@ public sealed class CatGatewayClient : IDisposable
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(uid);
         ArgumentException.ThrowIfNullOrWhiteSpace(roomId);
+        if (AppId != null && UserId != uid) throw new ArgumentException("User does not match this application client.");
         var req = new HttpRequestMessage(HttpMethod.Post, new Uri(_baseUri, path));
+        if (AppId != null) req.Headers.Add("X-CatRTC-App-ID", AppId);
         req.Headers.Add("X-Keke-UID", uid);
         return req;
     }
@@ -120,9 +153,9 @@ public sealed class CatGatewayClient : IDisposable
         bool? developmentSeat = null)
     {
         using var req = Request("v2/rtc/token", uid, roomId);
-        await AuthorizeAsync(req, ct).ConfigureAwait(false);
-        if (BusinessTicketProvider == null && isHost) req.Headers.Add("X-Keke-Is-Host", "true");
-        if (BusinessTicketProvider == null && developmentSeat.HasValue) req.Headers.Add("X-Keke-On-Mic", developmentSeat.Value ? "true" : "false");
+        await AuthorizeAsync(req, roomId, ct).ConfigureAwait(false);
+        if (AppId == null && BusinessTicketProvider == null && isHost) req.Headers.Add("X-Keke-Is-Host", "true");
+        if (AppId == null && BusinessTicketProvider == null && developmentSeat.HasValue) req.Headers.Add("X-Keke-On-Mic", developmentSeat.Value ? "true" : "false");
         req.Content = JsonContent.Create(new
         {
             room_id = roomId,
@@ -140,7 +173,7 @@ public sealed class CatGatewayClient : IDisposable
         var env = await resp.Content.ReadFromJsonAsync<GatewayEnvelope<TokenDataDto>>(cancellationToken: ct).ConfigureAwait(false);
         if (env?.Code != 0 || env.Data is null)
             throw new InvalidOperationException($"Token request rejected (code {env?.Code}).");
-        return env.Data.ToRtcConfig(uid, roomId);
+        return env.Data.ToRtcConfig(uid, roomId, AppId, _development);
     }
 
     public Task<CatFallbackDecision> ReportFallbackAsync(CatRtcConfig config, int errorCode, string detail,
@@ -162,8 +195,8 @@ public sealed class CatGatewayClient : IDisposable
     {
         version ??= (await FetchRouteAsync(uid, roomId, ct).ConfigureAwait(false)).RouteVersion;
         using var req = Request("v2/rtc/fallback", uid, roomId);
-        await AuthorizeAsync(req, ct).ConfigureAwait(false);
-        if (BusinessTicketProvider == null && isHost) req.Headers.Add("X-Keke-Is-Host", "true");
+        await AuthorizeAsync(req, roomId, ct).ConfigureAwait(false);
+        if (AppId == null && BusinessTicketProvider == null && isHost) req.Headers.Add("X-Keke-Is-Host", "true");
         req.Content = JsonContent.Create(new
         {
             room_id = roomId,
@@ -177,9 +210,9 @@ public sealed class CatGatewayClient : IDisposable
         resp.EnsureSuccessStatusCode();
         var env = await resp.Content.ReadFromJsonAsync<GatewayEnvelope<FallbackDataDto>>(cancellationToken: ct).ConfigureAwait(false);
         if (env?.Code != 0 || env.Data is not { } data || data.Provider is not ("catrtc" or "agora") ||
-            data.RouteVersion < version.Value)
+            data.AppId != AppId || data.RouteVersion < version.Value)
             throw new InvalidOperationException("Missing or stale fallback decision.");
-        var next = data.Session?.ToRtcConfig(uid, roomId);
+        var next = data.Session?.ToRtcConfig(uid, roomId, AppId, _development);
         if (next != null && next.Provider != data.Provider)
             throw new InvalidOperationException("Inconsistent fallback session.");
         return new CatFallbackDecision(data.FallbackTriggered, data.Provider, data.Reason,
@@ -197,7 +230,7 @@ public sealed class CatGatewayClient : IDisposable
     internal async Task<bool> ReportAndCheckRouteAsync(
         CatRtcConfig session, string evt, CatMediaSample? sample, CancellationToken ct = default)
     {
-        if (session.Provider != "catrtc" || string.IsNullOrWhiteSpace(session.Token))
+        if (!Owns(session) || session.Provider != "catrtc" || string.IsNullOrWhiteSpace(session.Token))
             throw new ArgumentException("CatRTC room token required.", nameof(session));
         if (evt is not ("join" or "stats" or "leave"))
             throw new ArgumentOutOfRangeException(nameof(evt));
@@ -304,6 +337,8 @@ public sealed class CatGatewayClient : IDisposable
 
     private class RouteDto
     {
+        [JsonPropertyName("app_id")] public string? AppId { get; set; }
+        [JsonPropertyName("media_room_id")] public string? MediaRoomId { get; set; }
         [JsonPropertyName("route_version")] public long RouteVersion { get; set; }
         [JsonPropertyName("provider")] public string Provider { get; set; } = "";
         [JsonPropertyName("room_id")] public string RoomId { get; set; } = "";
@@ -316,21 +351,23 @@ public sealed class CatGatewayClient : IDisposable
         [JsonPropertyName("catrtc_config")] public CatCfgDto? CatConfig { get; set; }
         [JsonPropertyName("encryption")] public EncDto? Encryption { get; set; }
 
-        private static bool IsSignalEndpoint(string? url) =>
+        private static bool IsSignalEndpoint(string? url, bool allowPlain) =>
             Uri.TryCreate(url, UriKind.Absolute, out var uri) &&
-            uri.Scheme is "ws" or "wss" && uri.Host.Length > 0 && uri.UserInfo.Length == 0;
+            (uri.Scheme == "wss" || allowPlain && uri.Scheme == "ws") && uri.Host.Length > 0 && uri.UserInfo.Length == 0;
 
-        public CatRtcConfig ToRtcConfig(string uid, string roomId)
+        public CatRtcConfig ToRtcConfig(string uid, string roomId, string? expectedApp, bool development)
         {
+            if (AppId != expectedApp || (AppId == null ? MediaRoomId != null : string.IsNullOrWhiteSpace(MediaRoomId)))
+                throw new InvalidOperationException("Invalid session application.");
             if (Uid != uid || RoomId != roomId || RouteVersion < 0 || Provider is not ("catrtc" or "agora") ||
                 string.IsNullOrWhiteSpace(Token))
                 throw new InvalidOperationException("Invalid session or mismatched room identity.");
             if (Provider == "catrtc")
             {
-                if (!IsSignalEndpoint(CatConfig?.WsUrl) ||
-                    (CatConfig?.BackupWsUrl is { Length: > 0 } backup && !IsSignalEndpoint(backup)))
+                if (!IsSignalEndpoint(CatConfig?.WsUrl, AppId == null || development) ||
+                    (CatConfig?.BackupWsUrl is { Length: > 0 } backup && !IsSignalEndpoint(backup, AppId == null || development)))
                     throw new InvalidOperationException("Invalid CatRTC signaling endpoint.");
-                if (!CatTokenExpiryMonitor.IsForSession(Token, uid, roomId))
+                if (!CatTokenExpiryMonitor.IsForSession(Token, uid, roomId, AppId, MediaRoomId))
                     throw new InvalidOperationException("Expired or mismatched room token.");
             }
 
@@ -356,6 +393,8 @@ public sealed class CatGatewayClient : IDisposable
                 EncryptionKey: encOn ? Encryption?.Key : null,
                 EncryptionSalt: encOn ? Encryption?.Salt : null)
             {
+                AppId = AppId,
+                MediaRoomId = MediaRoomId,
                 RouteVersion = RouteVersion,
                 Region = CatConfig?.Region,
                 NodeId = CatConfig?.NodeId,
@@ -384,6 +423,7 @@ public sealed class CatGatewayClient : IDisposable
 
     private sealed class FallbackDataDto
     {
+        [JsonPropertyName("app_id")] public string? AppId { get; set; }
         [JsonPropertyName("route_version")] public long RouteVersion { get; set; }
         [JsonPropertyName("fallback_triggered")] public bool FallbackTriggered { get; set; }
         [JsonPropertyName("provider")] public string Provider { get; set; } = "catrtc";
@@ -405,6 +445,8 @@ public sealed class CatTokenExpiryMonitor : IDisposable
     private sealed record Claims(
         [property: JsonPropertyName("exp")] long? Expiration,
         [property: JsonPropertyName("sub")] string? Subject,
+        [property: JsonPropertyName("app_id")] string? AppId,
+        [property: JsonPropertyName("room_id")] string? RoomId,
         [property: JsonPropertyName("video")] Grant? Video);
 
     private static Claims? ParseClaims(string jwt)
@@ -424,10 +466,12 @@ public sealed class CatTokenExpiryMonitor : IDisposable
 
     public static long? ParseExpirationUnix(string jwt) => ParseClaims(jwt)?.Expiration;
 
-    internal static bool IsForSession(string jwt, string uid, string roomId) =>
+    internal static bool IsForSession(string jwt, string uid, string roomId,
+        string? appId = null, string? mediaRoomId = null) =>
         ParseClaims(jwt) is { Expiration: long exp, Subject: string subject,
-            Video: { RoomJoin: true, Room: string room } } &&
-        exp > DateTimeOffset.UtcNow.ToUnixTimeSeconds() && uid == subject && roomId == room;
+            Video: { RoomJoin: true, Room: string room } } claims &&
+        claims.AppId == appId && (appId == null ? mediaRoomId == null : claims.RoomId == roomId && mediaRoomId != null) &&
+        exp > DateTimeOffset.UtcNow.ToUnixTimeSeconds() && uid == subject && (mediaRoomId ?? roomId) == room;
 
     public void Schedule(string jwt, Action onWillExpire)
     {
@@ -505,7 +549,7 @@ public sealed class CatRtcDualEngineRouter : IAsyncDisposable
         if (next.Provider is not ("catrtc" or "agora") || next.RouteVersion < 0 ||
             string.IsNullOrWhiteSpace(next.Uid) || string.IsNullOrWhiteSpace(next.RoomId) ||
             string.IsNullOrWhiteSpace(next.Token)) return false;
-        if (current == null || current.RoomId != next.RoomId || current.Uid != next.Uid) return !hotSwitch;
+        if (current == null || current.AppId != next.AppId || current.MediaRoomId != next.MediaRoomId || current.RoomId != next.RoomId || current.Uid != next.Uid) return !hotSwitch;
         return next.RouteVersion > current.RouteVersion ||
             next.RouteVersion == current.RouteVersion && next.Provider == current.Provider;
     }

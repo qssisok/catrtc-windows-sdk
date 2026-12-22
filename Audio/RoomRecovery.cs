@@ -164,6 +164,7 @@ public sealed partial class CatRtcEngine
         DisconnectReason.MediaFailure or DisconnectReason.ServerShutdown or DisconnectReason.StateMismatch;
 
     internal static bool Matches(CatRtcConfig before, CatRtcConfig after) =>
+        before.AppId == after.AppId && before.MediaRoomId == after.MediaRoomId &&
         before.RoomId == after.RoomId && before.Uid == after.Uid && after.Provider == "catrtc" &&
         after.RouteVersion >= before.RouteVersion &&
         (before.EncryptionKey == null || !string.IsNullOrEmpty(after.EncryptionKey));
@@ -254,7 +255,7 @@ public sealed partial class CatRtcEngine
                         continue;
                     }
                     ct.ThrowIfCancellationRequested();
-                    if (!next.IsConnected || next.Name != updated.RoomId || next.LocalParticipant?.Identity != updated.Uid)
+                    if (!next.IsConnected || next.Name != updated.SignalRoom || next.LocalParticipant?.Identity != updated.Uid)
                         throw new InvalidOperationException("Session identity mismatch.");
                     break;
                 }

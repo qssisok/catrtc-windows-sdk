@@ -33,6 +33,7 @@ public static class CatRtcNetSpecTests
         AdaptiveTests.Run();
         VerifyRtpCounters();
         await VerifyGatewayAsync().ConfigureAwait(false);
+        await VerifyApplicationAsync().ConfigureAwait(false);
         await VerifyRejectedJoinAsync().ConfigureAwait(false);
     }
 
@@ -277,6 +278,7 @@ public static class CatRtcNetSpecTests
         public string? Path { get; private set; }
         public string? Auth { get; private set; }
         public string? Seat { get; private set; }
+        public string? App { get; private set; }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
@@ -284,6 +286,7 @@ public static class CatRtcNetSpecTests
                 throw new InvalidOperationException("Missing authenticated user context");
             Path = request.RequestUri?.AbsolutePath;
             Auth = request.Headers.Authorization?.ToString();
+            App = request.Headers.TryGetValues("X-CatRTC-App-ID", out var ids) ? ids.Single() : null;
             Seat = request.Headers.TryGetValues("X-Keke-On-Mic", out var seats) ? seats.Single() : null;
             if (request.Method == HttpMethod.Get)
             {
@@ -293,6 +296,54 @@ public static class CatRtcNetSpecTests
             else Body = await request.Content!.ReadFromJsonAsync<JsonElement>(cancellationToken: ct);
             return new HttpResponseMessage { Content = JsonContent.Create(Response) };
         }
+    }
+
+    private static async Task VerifyApplicationAsync()
+    {
+        const string app = "app10001", user = "1001", room = "880192", media = "app10001:880192";
+        var claims = new { sub = user, app_id = app, room_id = room, exp = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 900,
+            video = new { room = media, roomJoin = true } };
+        var jwt = "e30." + Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(claims))
+            .TrimEnd('=').Replace('+', '-').Replace('/', '_') + ".test";
+        var session = new { provider = "catrtc", route_version = 9, uid = user, app_id = app, room_id = room,
+            media_room_id = media, token = jwt, catrtc_config = new { ws_url = "wss://media.example.test" } };
+        var handler = new StubGateway { Response = new { code = 0, data = session } };
+        using var http = new HttpClient(handler);
+        int issued = 0;
+        Task<string> Ticket(string uid, string id, CancellationToken ct)
+        {
+            if (uid != user || id != room) throw new Exception("Provider identity");
+            return Task.FromResult("ticket" + ++issued);
+        }
+        using var gateway = new CatGatewayClient(new Uri("https://gateway.example.test/client"), app, user, Ticket, httpClient: http);
+        var cfg = await gateway.FetchJoinConfigAsync(room);
+        if (cfg.AppId != app || cfg.RoomId != room || cfg.MediaRoomId != media || handler.App != app ||
+            handler.Auth != "Bearer ticket1" || handler.Seat != null) throw new Exception("Invalid app session");
+        await gateway.FetchRouteAsync(user, room);
+        if (handler.App != app || handler.Auth != "Bearer ticket2") throw new Exception("Route credentials");
+        await gateway.ReportFallbackAsync(cfg, 2001, "fixture");
+        if (handler.App != app || handler.Auth != "Bearer ticket3") throw new Exception("Fallback credentials");
+        await gateway.ReportTelemetryAsync(cfg, "leave", null);
+        if (handler.App != app || handler.Auth != "Bearer " + jwt || issued != 3 ||
+            handler.Body.GetProperty("room_id").GetString() != room) throw new Exception("Telemetry credentials");
+        foreach (var bad in new[] { session with { app_id = "app10002" }, session with { media_room_id = room },
+            session with { token = "bad" }, session with { catrtc_config = new { ws_url = "ws://media.example.test" } } })
+        {
+            handler.Response = new { code = 0, data = bad };
+            try { await gateway.FetchJoinConfigAsync(room); throw new Exception("Accepted invalid session"); }
+            catch (InvalidOperationException) { }
+        }
+        try { await gateway.FetchRouteAsync("1002", room); throw new Exception("Wrong user"); }
+        catch (ArgumentException) { }
+        if (issued != 7 || CatRtcEngine.Matches(cfg, cfg with { AppId = "app10002" }) ||
+            CatTokenExpiryMonitor.IsForSession(jwt, user, room, "app10002", media))
+            throw new Exception("App session binding");
+        try
+        {
+            using var bad = new CatGatewayClient(new Uri("http://gateway.example.test"), app, user, Ticket, httpClient: http);
+            throw new Exception("Accepted cleartext");
+        }
+        catch (ArgumentException) { }
     }
 
     private static async Task VerifyGatewayAsync()
