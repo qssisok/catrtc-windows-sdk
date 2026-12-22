@@ -150,7 +150,13 @@ internal sealed class RoomSpeechGuard
         // Reject quiet/no-reference blocks. Project up to three delayed render
         // components out of the mic before deciding whether near speech is present.
         double typical = farTotal * Frame / _length;
-        double threshold = Math.Max(Frame * 350.0 * 350, farEnergy * .018);
+        // A loud, unrelated playback stream can keep the ordinary energy gate
+        // closed. Require an entire window of delay evidence before admitting a
+        // quieter near speaker. Never carry this exception into a later frame.
+        float coherence = typical > Frame * 8000.0 * 8000 && input < typical * .07
+            ? _model.PeakCorrelationSquared : 1;
+        bool loudReference = coherence < .5f * .5f;
+        double threshold = loudReference ? Frame * 500.0 * 500 : Math.Max(Frame * 350.0 * 350, farEnergy * .018);
         bool protect = farEnergy > Frame * 160.0 * 160 && input > threshold;
         if (protect)
         {
@@ -162,21 +168,26 @@ internal sealed class RoomSpeechGuard
         // A strong onset must exceed both recent average and peak echo guards.
         // Retain eligibility for 160 ms across syllables, but never below threshold.
         double remaining = Energy(_candidate);
-        if (protect && remaining > Math.Max(typical * .19, farEnergy * .06)) _active = 16;
+        if (!loudReference && protect && remaining > Math.Max(typical * .19, farEnergy * .06)) _active = 16;
         else _active = Math.Max(0, _active - 1);
-        protect &= _active > 0;
+        protect &= _active > 0 || loudReference;
         if (protect)
         {
             // Preserve the conservative single-block gate. Only after it accepts a
             // near signal, try a multi-frame projection. Reject a stale path fit
             // if subtracting it adds significant energy to this capture block.
             for (int j = 0; j < Frame; ++j) _projection[j] = samples[j];
-            if (_model.Project(_projection, _far.AsSpan(History + _cursor - _length, _length)))
+            // A modest path gain is still audible against a loud reference.
+            // A partial match must yield a credible residual. A failed fit is
+            // acceptable only for a highly decorrelated signal.
+            if (_model.Project(_projection, _far.AsSpan(History + _cursor - _length, _length), loudReference))
             {
                 double projected = Energy(_projection);
-                if (projected < threshold) protect = false;
+                if (projected < threshold || loudReference && projected < .12 * input) protect = false;
                 else if (projected < input * 1.15) _projection.CopyTo(_candidate, 0);
+                else if (loudReference) protect = false;
             }
+            else if (loudReference && coherence > .18f * .18f) protect = false;
         }
         for (int i = 0; i < Frame; i++)
         {

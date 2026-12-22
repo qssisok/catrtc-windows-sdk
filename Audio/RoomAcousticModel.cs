@@ -89,9 +89,22 @@ internal sealed class RoomAcousticModel
         }
     }
 
+    // The projection consumes the scores, so this check must run before Project.
+    internal float PeakCorrelationSquared
+    {
+        get
+        {
+            if (_frames < Window / Frame) return 1;
+            float peak = 0;
+            foreach (float score in _scores)
+                peak = Math.Max(peak, score);
+            return peak;
+        }
+    }
+
     // Refine at most four distinct peaks at full resolution. Fit each additional
     // path to the remaining error. Subtract from the original full-band signal.
-    internal bool Project(Span<float> samples, ReadOnlySpan<float> render)
+    internal bool Project(Span<float> samples, ReadOnlySpan<float> render, bool loudReference)
     {
         if (_frames < 4) return false;
         bool matched = false;
@@ -127,7 +140,7 @@ internal sealed class RoomAcousticModel
                 best = score;
                 delay = lag;
             }
-            if (delay < 0 || Math.Abs(gain) is < .035 or > .90) continue;
+            if (delay < 0 || Math.Abs(gain) < (loudReference ? .01 : .035) || Math.Abs(gain) > .90) continue;
             matched = true;
             int filtered = History + _cursor - Window - delay;
             int original = render.Length - Frame - delay;

@@ -26,6 +26,10 @@ internal static class EchoCancellationTests
         CheckPath(38, reflection: true, channels: 2, changing: true);
         CheckResidualGuard();
         CheckDoubleTalkProtection();
+        CheckLoudRender(0, true);
+        CheckLoudRender(.3, false);
+        CheckLoudRender(.06, false);
+        CheckLoudRender(.06, true);
     }
 
     private static void CheckNoiseAndSpeech()
@@ -300,6 +304,83 @@ internal static class EchoCancellationTests
         guard.Capture(capture, false);
         guard.Protect(output);
         if (Array.Exists(output, v => v != 0)) throw new InvalidOperationException("Stale speech leak");
+    }
+
+    // A near-full-scale render must not erase a quieter, independent speaker.
+    // Probe every second: a whole-call average hides several seconds of silence.
+    private static void CheckLoudRender(double echoGain, bool speaking)
+    {
+        using var aec = new RoomEchoCanceller(renderChannels: 2);
+        var render = new short[2 * Frame];
+        var mic = new short[Frame];
+        var echo = new short[6 * Frame];
+        // WebRTC APM takes about 15 ms. The optional neural stage adds 10 ms.
+        int latency = Frame * 5 / 2;
+        var speech = new short[latency];
+        var reflected = new double[speech.Length];
+        var dry = new short[Frame];
+        var path = new double[Frame];
+        var random = new Random(360);
+        double phase = 0, breath = 0, xx = 0, yy = 0, xy = 0, rr = 0, yr = 0, xr = 0;
+        double worst = double.PositiveInfinity, minCorrelation = 1, maxEcho = -120;
+        int lag = 0;
+        for (int tick = 0; tick < 800; tick++)
+        {
+            for (int i = 0; i < Frame; ++i)
+            {
+                int k = tick * Frame + i;
+                phase += Math.Tau * (178 + 30 * Math.Sin(tick * .07)) / 48000;
+                breath = .75 * breath + 300 * (2 * random.NextDouble() - 1);
+                double local = speaking ? (1300 * Math.Sin(phase) + 1400 * Math.Sin(3 * phase) +
+                    1050 * Math.Sin(7 * phase) + 600 * Math.Sin(11 * phase) + breath) *
+                    (.8 + .2 * Math.Sin(.197 * tick)) : 0;
+                double far = 31456 * Math.Sin(Math.Tau * 300 * k / 48000) +
+                    1700 * Math.Sin(Math.Tau * (122 * k / 48000.0 + 8 * Math.Sin(k * .0005))) +
+                    900 * (random.NextDouble() * 2 - 1);
+                var sample = (short)Math.Clamp(far, short.MinValue, short.MaxValue);
+                render[2 * i] = render[2 * i + 1] = sample;
+                double reflection = echoGain * echo[k % echo.Length];
+                echo[k % echo.Length] = sample;
+                mic[i] = (short)(local + reflection);
+                dry[i] = (short)local;
+                path[i] = reflection;
+            }
+            aec.Render(render);
+            aec.ProcessCapture(mic);
+            if (tick == 0 && aec.TakeNeuralStatus() != true) latency -= Frame;
+            for (int i = 0; i < Frame; ++i)
+            {
+                double x = speech[lag], y = mic[i], r = reflected[lag];
+                speech[lag] = dry[i];
+                reflected[lag] = path[i];
+                lag = (lag + 1) % latency;
+                xx += x * x; yy += y * y; xy += x * y;
+                rr += r * r; yr += y * r; xr += x * r;
+            }
+            if (tick % 100 != 99) continue;
+            double floor = Math.Max(1, xx);
+            if (speaking)
+            {
+                worst = Math.Min(worst, 10 * Math.Log10(Math.Max(1, yy) / floor));
+                minCorrelation = Math.Min(minCorrelation, xy / Math.Sqrt(floor * Math.Max(1, yy)));
+            }
+            if (echoGain > 0)
+            {
+                // During double talk remove the projection of the echo on the known
+                // near voice. In far-only windows count all residual output power.
+                double leakage = speaking
+                    ? Math.Abs(yr - xr * xy / floor) / Math.Max(1, rr - xr * xr / floor)
+                    : Math.Sqrt(yy / Math.Max(1, rr));
+                maxEcho = Math.Max(maxEcho, 20 * Math.Log10(Math.Max(1e-6, leakage)));
+            }
+            xx = yy = xy = rr = yr = xr = 0;
+        }
+        string near = speaking ? $" worst-gain={worst:F2}dB min-r={minCorrelation:F3}" : "";
+        string leak = echoGain > 0 ? $" max-echo={maxEcho:F2}dB" : "";
+        Console.WriteLine($"AEC loud render near={speaking} reflection={echoGain:F2}{near}{leak}");
+        if (!aec.Active || speaking && (worst < (echoGain == 0 ? -6 : -9) || minCorrelation < .5) ||
+            echoGain > 0 && maxEcho > -18)
+            throw new InvalidOperationException("Loud speaker suppressed near voice or leaked echo.");
     }
 
     // Account for processing latency before comparing the input and output waveforms.
