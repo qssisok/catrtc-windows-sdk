@@ -14,7 +14,7 @@ internal sealed class RoomJitterControl
         if (jitter >= .030 || concealed >= 1440 || (nack > 0 && concealed >= 480))
         {
             _healthy = 0;
-            if (++_impaired >= 2)
+            if (++_impaired >= 2 || (jitter >= .090 && concealed >= 4800))
             {
                 MinimumMs = Math.Min(120, MinimumMs + 40);
                 _impaired = 0;

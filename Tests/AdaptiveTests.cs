@@ -94,6 +94,13 @@ internal static class AdaptiveTests
             control.Observe(14, null);
             for (int i = 0; i < 6; ++i) control.Observe(0, 30, 100, 12);
             Require(control.Target == full * 3 / 4, "normal RTCP recovery after protection cleared");
+            var emergency = new RoomUplink(profile);
+            Require(emergency.Observe(null, null, 100, 40) == "poor", "Emergency retransmission threshold");
+            for (int i = 0; i < 9; ++i) emergency.Observe(null, 19);
+            Require(emergency.Target == full / 2, "RTT alone cannot prove loss recovery");
+            var ice = new RoomUplink(profile);
+            Require(ice.Observe(null, null, 0, null, 900) == null &&
+                ice.Observe(null, null, 100, null, 500) == "poor", "High ICE RTT requires live uplink");
             var receiverOnly = new CatMediaSample(CatRole.Broadcaster, false, RxLossPct: 80, RttMs: 700)
                 { ConcealedSamples = 24000, RxNackCount = 100 };
             Require(control.Apply(receiverOnly, "").NetworkState == null, "downlink must not drive uplink");
@@ -103,6 +110,8 @@ internal static class AdaptiveTests
 
     private static void CheckReceiver()
     {
+        var burst = new RoomJitterControl();
+        Require(burst.Observe(.090, 4800, 0) == 40, "Severe simultaneous jitter and concealment");
         var floor = new RoomJitterControl();
         Require(floor.Observe(.04, 0, 0) == 0 && floor.Observe(.03, 0, 0) == 40, "persistent jitter");
         Require(floor.Observe(null, 480, 1) == 40 && floor.Observe(null, 1440, 0) == 80, "late repair");

@@ -194,7 +194,7 @@ internal sealed class CatRtpStatistics
     {
         var tx = new Dictionary<StreamKey, Counter>();
         var rx = new Dictionary<StreamKey, Counter>();
-        int? iceRtt = null, feedbackRtt = null, jitter = null, feedbackJitter = null;
+        int? iceRtt = null, senderIceRtt = null, feedbackRtt = null, jitter = null, feedbackJitter = null;
         double? txLoss = null;
         bool allReceived = true;
 
@@ -208,7 +208,10 @@ internal sealed class CatRtpStatistics
             {
                 if (s.CandidatePair is { Rtc: { } rtc, CandidatePair_: { HasCurrentRoundTripTime: true } pair }
                     && selected.Contains(rtc.Id))
+                {
                     iceRtt = MaxMs(iceRtt, pair.CurrentRoundTripTime);
+                    if (report.Sending) senderIceRtt = MaxMs(senderIceRtt, pair.CurrentRoundTripTime);
+                }
 
                 if (report.Sending)
                 {
@@ -257,7 +260,7 @@ internal sealed class CatRtpStatistics
         {
             TxKbps = upload.Kbps, RxKbps = download.Kbps,
             TxLossPct = txLoss, RxLossPct = download.LossPct,
-            UplinkRttMs = feedbackRtt,
+            UplinkRttMs = feedbackRtt, UplinkIceRttMs = senderIceRtt,
             TxRetransmitKbps = upload.RetransmitKbps,
             RxNackCount = allReceived ? download.Nacks : null,
             JitterBufferMs = allReceived ? download.DelayMs : null,

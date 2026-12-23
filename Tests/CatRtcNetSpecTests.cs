@@ -19,8 +19,48 @@ namespace Keke.CatRTC.Net.Tests;
 
 public static class CatRtcNetSpecTests
 {
+    private static async Task CheckOutboxAsync()
+    {
+        int step = 0, errors = 0;
+        long clock = 0;
+        var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var box = new TelemetryOutbox(() => clock, (ms, _) => { clock += ms; return Task.CompletedTask; });
+        long timestamp = 0;
+        box.Enqueue(async (delivery, _) =>
+        {
+            await start.Task;
+            if (++step == 1)
+            {
+                if (delivery.Attempt != 1 || delivery.Replayed) throw new InvalidOperationException();
+                timestamp = delivery.SampledAtMs;
+                throw new HttpRequestException("Unavailable", null, System.Net.HttpStatusCode.ServiceUnavailable);
+            }
+            if (step != 2 || delivery.Attempt != 2 || !delivery.Replayed || delivery.SampledAtMs != timestamp)
+                throw new InvalidOperationException();
+            clock += 1200;
+        }, () => ++errors);
+        box.Enqueue((delivery, _) =>
+        {
+            if (++step != 3 || delivery.Attempt != 1 || !delivery.Replayed) throw new InvalidOperationException();
+            throw new HttpRequestException("Unauthorized", null, System.Net.HttpStatusCode.Unauthorized);
+        }, () => ++errors);
+        box.Enqueue((delivery, _) =>
+        {
+            if (++step != 4 || !delivery.Replayed) throw new InvalidOperationException();
+            clock += 45000;
+            return Task.CompletedTask;
+        }, () => ++errors);
+        box.Enqueue((_, _) => { ++step; return Task.CompletedTask; }, () => ++errors);
+        start.SetResult();
+        await box.FinishAsync();
+        if (step != 4 || errors != 2 || clock != 46400)
+            throw new InvalidOperationException("Telemetry ordering, idempotency, authorization or TTL.");
+        Console.WriteLine("PASS ordered telemetry replay, stable capture timestamp, authorization and expiration");
+    }
+
     public static async Task RunAllSelfChecksAsync()
     {
+        await CheckOutboxAsync();
         VerifySoftLimiterAndDualBusIsolation();
         VerifyVoice80HzHpfAndStudioDirectBypass();
         VerifyAes128GcmFrameCryptorAndSdpRewriter();
@@ -513,7 +553,11 @@ public static class CatRtcNetSpecTests
         call.Decoded();
         var stats = call.Stamp(sample with { EmittedSamples = 48000 });
         handler.Response = new { code = 0, data = new { rejoin_required = true } };
-        if (!await regional.ReportAndCheckRouteAsync(located, "stats", stats, default) ||
+        var delivery = new TelemetryOutbox.Delivery(1760000000000, 2, true);
+        if (!await regional.ReportAndCheckRouteAsync(located, "stats", stats, default, delivery) ||
+            handler.Body.GetProperty("sampled_at_ms").GetInt64() != delivery.SampledAtMs ||
+            handler.Body.GetProperty("upload_attempt").GetInt32() != 2 ||
+            !handler.Body.GetProperty("replayed").GetBoolean() ||
             handler.Body.GetProperty("sample_seq").GetInt64() != 2 ||
             handler.Body.GetProperty("emitted_samples").GetInt64() != 48000 ||
             handler.Body.GetProperty("first_audio_ms").GetInt64() < join.JoinMs ||

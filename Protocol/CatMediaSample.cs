@@ -47,6 +47,7 @@ public sealed record CatMediaSample(
     public long? ConcealedSamples { get; init; }
     /// <summary>Fresh sender-side RTCP feedback. ICE and receiver measurements never drive the encoder.</summary>
     public int? UplinkRttMs { get; init; }
+    internal int? UplinkIceRttMs { get; init; }
     public string? BgmState { get; init; }
     public int? BgmPositionMs { get; init; }
     public int? BgmLocalVolume { get; init; }

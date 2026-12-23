@@ -18,7 +18,7 @@ internal sealed class RoomUplink(CatAudioProfile profile)
     };
 
     internal int Target => Ceiling(profile) * (4 - _tier) / 4;
-    internal string? Observe(double? loss, int? rtt, double? sent = null, double? retried = null)
+    internal string? Observe(double? loss, int? rtt, double? sent = null, double? retried = null, int? senderIceRtt = null)
     {
         if (loss is not (>= 0 and <= 100)) loss = null;
         if (rtt is not (>= 0 and < 3600000)) rtt = null;
@@ -28,12 +28,13 @@ internal sealed class RoomUplink(CatAudioProfile profile)
         double? share = sent is >= 16 and < double.PositiveInfinity && retried >= 0 && retried <= sent
             ? retried / sent : null;
         int pressure = share >= 0.25 ? 2 : share >= 0.18 ? 1 : 0;
-        int limit = Math.Min(pressure, _lastPressure);
+        bool emergency = share >= .40 || (sent is > 0 and < double.PositiveInfinity && senderIceRtt is >= 500 and < 3600000);
+        int limit = emergency ? 2 : Math.Min(pressure, _lastPressure);
         _lastPressure = pressure;
-        if (!feedback && !share.HasValue) return null;
+        if (!emergency && !feedback && !share.HasValue) return null;
         if (limit != 0) _protecting = true;
 
-        // Require two fresh windows from the same source for either threshold.
+        // Moderate repair pressure requires two fresh windows, extreme pressure acts immediately.
         // RTCP has its own cadence and can still request an immediate downshift.
         if (loss >= 10 || rtt >= 500)
         {
@@ -55,7 +56,7 @@ internal sealed class RoomUplink(CatAudioProfile profile)
             _tier = Math.Max(_tier, limit);
             _healthy = 0;
         }
-        else if (feedback && ++_healthy >= 6)
+        else if (loss.HasValue && ++_healthy >= 6)
         {
             _tier = Math.Max(0, _tier - 1);
             if (_tier == 0) _protecting = false;
@@ -66,7 +67,7 @@ internal sealed class RoomUplink(CatAudioProfile profile)
 
     public CatMediaSample Apply(CatMediaSample sample, string sid)
     {
-        string? state = Observe(sample.TxLossPct, sample.UplinkRttMs, sample.TxKbps, sample.TxRetransmitKbps);
+        string? state = Observe(sample.TxLossPct, sample.UplinkRttMs, sample.TxKbps, sample.TxRetransmitKbps, sample.UplinkIceRttMs);
         // Never report a recommendation as applied. A reconnect can create a new native sender.
         int? actual = RoomNativeAudio.Bitrate(sid);
         if (state != null && actual.HasValue && actual != Target)

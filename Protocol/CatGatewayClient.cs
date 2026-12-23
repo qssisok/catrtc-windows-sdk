@@ -228,7 +228,8 @@ public sealed class CatGatewayClient : IDisposable
         => ReportAndCheckRouteAsync(session, evt, sample, ct);
 
     internal async Task<bool> ReportAndCheckRouteAsync(
-        CatRtcConfig session, string evt, CatMediaSample? sample, CancellationToken ct = default)
+        CatRtcConfig session, string evt, CatMediaSample? sample, CancellationToken ct = default,
+        TelemetryOutbox.Delivery? delivery = null)
     {
         if (!Owns(session) || session.Provider != "catrtc" || string.IsNullOrWhiteSpace(session.Token))
             throw new ArgumentException("CatRTC room token required.", nameof(session));
@@ -248,6 +249,9 @@ public sealed class CatGatewayClient : IDisposable
             carrier = Carrier,
             call_id = call?.CallId,
             sample_seq = call?.SampleSeq,
+            sampled_at_ms = delivery?.SampledAtMs,
+            upload_attempt = delivery?.Attempt,
+            replayed = delivery?.Replayed,
             join_ms = call?.JoinMs,
             first_audio_ms = call?.FirstAudioMs,
             reconnect_count = call?.ReconnectCount,

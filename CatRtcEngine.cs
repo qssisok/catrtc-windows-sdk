@@ -82,6 +82,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
         internal LocalAudioTrack? Mic;
         internal AudioSource? Input;
         internal LocalTrackPublication? Published;
+        internal TelemetryOutbox? Reports;
         internal Task Reporting = Task.CompletedTask, WatchingRoute = Task.CompletedTask;
         internal bool Sending => Pump is { Active: true } && Mic is { IsMuted: false } &&
             Audio.Capturing && Published is { } pub &&
@@ -173,6 +174,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                     s.Ready = true;
                     joined = s;
                     Schedule(s);
+                    if (_gateway != null) s.Reports = new TelemetryOutbox();
                     s.Reporting = Task.Run(() => ReportAsync(s));
                     s.WatchingAudio = Task.Run(() => WatchAudioAsync(s));
                     if (_gateway != null) s.WatchingRoute = Task.Run(() => WatchRouteAsync(s));
@@ -539,24 +541,19 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
         }
     }
 
-    private async Task SendAsync(Session s, string kind, CatMediaSample? sample, CancellationToken ct,
-        Room? sampledRoom = null)
+    private void QueueReport(Session s, string kind, CatMediaSample sample, Room? sampledRoom = null)
     {
-        if (_gateway == null) return;
-        try
+        if (_gateway == null || s.Reports == null) return;
+        var cfg = s.Config;
+        var room = s.Room;
+        if (sampledRoom != null && (!ReferenceEquals(sampledRoom, room) || Volatile.Read(ref s.Rejoining) != 0)) return;
+        s.Reports.Enqueue(async (delivery, ct) =>
         {
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            deadline.CancelAfter(3000);
-            var cfg = s.Config;
-            var room = s.Room;
-            if (sampledRoom != null && (!ReferenceEquals(sampledRoom, room) || Volatile.Read(ref s.Rejoining) != 0)) return;
-            bool migrate = await _gateway.ReportAndCheckRouteAsync(cfg, kind, sample, deadline.Token).ConfigureAwait(false);
+            bool migrate = await _gateway.ReportAndCheckRouteAsync(cfg, kind, sample, ct, delivery).ConfigureAwait(false);
             if (migrate && !ct.IsCancellationRequested && ReferenceEquals(room, s.Room) && Current(s) &&
                 cfg.RouteVersion == s.Config.RouteVersion)
                 Recover(s, room, cfg.RouteVersion, requireNewer: true);
-        }
-        catch (Exception) when (ct.IsCancellationRequested) { }
-        catch (Exception) { Notify(s, () => OnTelemetryError?.Invoke(kind)); }
+        }, () => Notify(s, () => OnTelemetryError?.Invoke(kind)));
     }
 
     private async Task WatchRouteAsync(Session s)
@@ -602,12 +599,12 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
     {
         var ct = s.Life.Token;
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
-        await SendAsync(s, "join", s.Call.Stamp(new CatMediaSample(CatRole.Audience, true, AudioMode: s.Audio.Mode,
+        QueueReport(s, "join", s.Call.Stamp(new CatMediaSample(CatRole.Audience, true, AudioMode: s.Audio.Mode,
             Route: s.Audio.Route, SampleRateHz: s.Audio.SampleRateHz)
         {
             RequestedChannels = s.Channels.Requested,
             ChannelFallback = s.Channels.Fallback
-        }), ct).ConfigureAwait(false);
+        }));
         while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
         {
             CatMediaSample sample;
@@ -691,7 +688,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                 OnActiveSpeakersVolume?.Invoke(speakers);
                 OnMediaSample?.Invoke(sample);
             });
-            await SendAsync(s, "stats", sample, ct, sampledRoom).ConfigureAwait(false);
+            QueueReport(s, "stats", sample, sampledRoom);
         }
     }
 
@@ -728,8 +725,8 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
             Cleanup(() => ReleaseMic(s));
             Cleanup(s.Room.Dispose);
             if (s == _session) _session = null;
-            if (leave) await SendAsync(s, "leave", s.Call.Stamp(new CatMediaSample(s.Role, true)),
-                CancellationToken.None).ConfigureAwait(false);
+            if (leave) QueueReport(s, "leave", s.Call.Stamp(new CatMediaSample(s.Role, true)));
+            if (s.Reports != null) await s.Reports.FinishAsync().ConfigureAwait(false);
             if (failed) System.Diagnostics.Trace.TraceWarning("CatRTC: incomplete session cleanup.");
         }
     }
