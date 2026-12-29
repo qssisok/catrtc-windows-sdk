@@ -35,6 +35,12 @@ public sealed record CatMediaSample(
 
     public int? TxTargetKbps { get; init; }
     public string? NetworkState { get; init; }
+    public string? SoundCardMode { get; init; }
+    public bool? ExternalInput { get; init; }
+    public bool? SoundCardDirect { get; init; }
+    public bool? AgcEnabled { get; init; }
+    public bool? MusicDetected { get; init; }
+    public bool? FeedbackSuppressed { get; init; }
     public bool? NsEnabled { get; init; }
     /// <summary>Actual and target NetEq delays, weighted by emitted samples over this interval.</summary>
     public int? JitterBufferMs { get; init; }

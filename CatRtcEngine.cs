@@ -26,6 +26,8 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
     private long _leaves;
     private string? _inputId, _outputId;
     private CatAudioProfile? _profile;
+    private readonly object _preferenceGate = new();
+    private volatile CapturePreferences _preferences = new();
     private bool _preferStereo = true;
 
     public event Action<string, string, int>? OnJoinedRoom;
@@ -60,7 +62,9 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
         internal readonly CatTokenExpiryMonitor Expiry = new();
         internal CatRtpStatistics Rtp = new();
         internal RoomUplink? Uplink;
-        internal readonly Dictionary<string, RoomReceiver> Remote = new();
+        // Subscription changes are serialized by _control. Mute events must also be able
+        // to look up one live receiver without blocking the native dispatcher on _control.
+        internal readonly System.Collections.Concurrent.ConcurrentDictionary<string, RoomReceiver> Remote = new();
         internal readonly HashSet<string> Peers = new();
         internal readonly RoomMusic Music = new();
         internal IRoomAudio Audio = null!;
@@ -223,7 +227,11 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                         live.Add(p.Sid);
                         if (s.Remote.TryGetValue(p.Sid, out var old))
                         {
-                            if (old.Track == track) continue;
+                            if (old.Track == track && ReferenceEquals(old.Publication, p))
+                            {
+                                if (old.SetPublicationMuted()) Interlocked.Increment(ref s.Subscriptions);
+                                continue;
+                            }
                             old.Dispose();
                         }
                         Interlocked.Increment(ref s.Subscriptions);
@@ -231,12 +239,13 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                             _ => { if (Active() && !s.NativeReconnect && Volatile.Read(ref s.Rejoining) == 0)
                                 Fail(s, CatErrorCode.IceMediaFailed, "remote_audio_failed"); },
                             () => { if (Active()) s.Call.Decoded(); });
+                        // Reconcile a transition between opening the stream and registering it.
+                        s.Remote[p.Sid].SetPublicationMuted();
                     }
                 }
                 foreach (var sid in s.Remote.Keys.Except(live).ToArray())
                 {
-                    s.Remote[sid].Dispose();
-                    s.Remote.Remove(sid);
+                    if (s.Remote.TryRemove(sid, out var receiver)) receiver.Dispose();
                     Interlocked.Increment(ref s.Subscriptions);
                 }
                 foreach (var uid in s.Peers.Except(peers.Select(p => p.Identity)).ToArray())
@@ -254,11 +263,23 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
         room.TrackSubscribed += (_, _) => Sync();
         room.TrackUnsubscribed += (_, _) => Sync();
         room.TrackUnpublished += (_, _) => Sync();
+        void RemoteMute(string uid, RemoteTrackPublication publication, bool muted)
+        {
+            // A delayed event for a replaced publication must not flush its replacement.
+            if (s.Remote.TryGetValue(publication.Sid, out var receiver))
+            {
+                if (uid != receiver.Uid || !ReferenceEquals(publication, receiver.Publication)) return;
+                if (receiver.SetPublicationMuted(muted))
+                    Interlocked.Increment(ref s.Subscriptions); // invalidate stats awaiting RTP
+            }
+            if (publication.Source == Source.SourceMicrophone)
+                Notify(s, () => OnRemoteAudioMuted?.Invoke(uid, muted));
+        }
         room.TrackMuted += (_, e) =>
         {
             if (!Active()) return;
-            if (e.Participant is RemoteParticipant && e.Publication.Source == Source.SourceMicrophone)
-                Notify(s, () => OnRemoteAudioMuted?.Invoke(e.Participant.Identity, true));
+            if (e.Participant is RemoteParticipant && e.Publication is RemoteTrackPublication p)
+                RemoteMute(e.Participant.Identity, p, true);
             else if (e.Participant == room.LocalParticipant && s.Pump is { Active: true } && e.Publication.IsMuted &&
                 ReferenceEquals(s.Published, e.Publication))
                 Revoke(s, false);
@@ -266,8 +287,8 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
         room.TrackUnmuted += (_, e) =>
         {
             if (!Active()) return;
-            if (e.Participant is RemoteParticipant && e.Publication.Source == Source.SourceMicrophone)
-                Notify(s, () => OnRemoteAudioMuted?.Invoke(e.Participant.Identity, false));
+            if (e.Participant is RemoteParticipant && e.Publication is RemoteTrackPublication p)
+                RemoteMute(e.Participant.Identity, p, false);
         };
         room.LocalTrackUnpublished += (_, e) =>
         {
@@ -464,7 +485,11 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
         s.Pump = new CapturePump(s.Input!, s.Music, _ => Fail(s, CatErrorCode.AudioDeviceBusy, "send_failed"));
         // Publish the pump first so a concurrent mute either blocks this pump or invalidates the intent.
         if (!canStart()) return false;
-        s.Audio.StartCapture(s.Pump.Enqueue, s.Config.AudioProfile, _inputId);
+        lock (_preferenceGate)
+        {
+            if (!s.Audio.ConfigureProcessing(_preferences)) return false;
+            s.Audio.StartCapture(s.Pump.Enqueue, s.Config.AudioProfile, _inputId);
+        }
         // WASAPI starts asynchronously. Wait for actual PCM, including legitimate digital silence.
         return await s.Pump.FirstFrame.WaitAsync(TimeSpan.FromSeconds(3), s.Life.Token).ConfigureAwait(false);
     }
@@ -633,7 +658,10 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                     .Select(r => r.Track).ToArray();
                 var meter = s.Audio.TakeMeters();
                 var raw = s.Audio.TakeCaptureLevel();
-                var neural = s.Audio.TakeNeuralStatus();
+                var diagnostics = s.Audio.TakeDiagnostics();
+                bool measured = published != null && !s.Music.VoiceMuted && s.Audio.Capturing &&
+                    (s.Audio is CatRoomAudio ? diagnostics.HasValue : raw.HasValue || meter.AudioLevel.HasValue);
+                var neural = diagnostics?.Neural ?? s.Audio.TakeNeuralStatus();
                 foreach (var receiver in s.Remote.Values)
                 {
                     var (frames, level, channels) = receiver.Take();
@@ -647,17 +675,19 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                     AudioMode: s.Audio.Mode, Input: s.Audio.Input, Route: s.Audio.Route, SampleRateHz: s.Audio.SampleRateHz,
                     DecodedFrames: levels.Sum(x => x.Frames), DecodedLevel: levels.Max(x => x.Level),
                     RenderedFrames: meter.RenderedFrames, RenderedLevel: meter.RenderedLevel,
-                    AecEnabled: published != null ? s.Audio.AecEnabled : null)
+                    AecEnabled: measured ? diagnostics?.Aec ?? s.Audio.AecEnabled : null)
                 {
                     RequestedChannels = s.Channels.Requested,
                     ChannelFallback = s.Channels.Fallback,
                     PlayoutChannels = s.Audio.PlayoutChannels,
-                    NeuralNsEnabled = published != null &&
-                        !s.Music.VoiceMuted && s.Audio.Capturing
-                        ? s.Config.AudioProfile == CatAudioProfile.StudioDirect ? false : neural
-                        : null,
-                    NsEnabled = published == null || s.Music.VoiceMuted ? null :
-                        s.Config.AudioProfile == CatAudioProfile.StudioDirect ? false : s.Audio.NsEnabled,
+                    SoundCardMode = _preferences.Mode,
+                    ExternalInput = measured ? diagnostics?.External : null,
+                    SoundCardDirect = measured ? diagnostics?.Direct : null,
+                    AgcEnabled = measured ? diagnostics?.Agc : null,
+                    MusicDetected = measured ? diagnostics?.Music : null,
+                    FeedbackSuppressed = measured ? diagnostics?.Feedback : null,
+                    NeuralNsEnabled = measured ? neural : null,
+                    NsEnabled = measured ? diagnostics?.Ans ?? s.Audio.NsEnabled : null,
                     CaptureLevel = published != null ? raw : null,
                     RemoteAudio = Array.AsReadOnly(tracks)
                 };
@@ -678,6 +708,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
             sample = s.Call.Stamp(sample);
             Notify(s, () =>
             {
+                if (subscriptions != Interlocked.Read(ref s.Subscriptions) || !ReferenceEquals(sampledRoom, s.Room)) return;
                 var speakers = new List<(string Uid, int Volume)>();
                 foreach (var track in sample.RemoteAudio)
                 {
@@ -767,6 +798,25 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
         return true;
     }
 
+    public bool SetSoundCardMode(string mode)
+    {
+        if (mode is not ("auto" or "direct" or "processed")) return false;
+        lock (_preferenceGate) return ApplyPreferences(_preferences with { Mode = mode });
+    }
+
+    public bool SetAudio3A(bool aec, bool ans, bool agc)
+    {
+        lock (_preferenceGate) return ApplyPreferences(_preferences with { Aec = aec, Ans = ans, Agc = agc });
+    }
+
+    private bool ApplyPreferences(CapturePreferences next)
+    {
+        if (_disposed) return false;
+        if (Connected is { } s && !s.Audio.ConfigureProcessing(next)) return false;
+        _preferences = next;
+        return true;
+    }
+
     public bool SetAudioProfile(CatAudioProfile profile)
     {
         if (_session != null || !Enum.IsDefined(profile)) return false;
@@ -790,9 +840,11 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
 
     public bool StartProcessLoopback(uint targetProcessId, int publishVolume = 80) => false;
     public void StopProcessLoopback() { }
-    public bool PlayEffect(string key, string filePath, int loops = 1, int volume = 100) => false;
-    public void SetEffectVolume(string key, int volume) { }
-    public void StopEffect(string key) { }
+    /// <summary>Local playback only. Mono or stereo PCM16 WAV up to 30 seconds, -1 loops forever.</summary>
+    public bool PlayEffect(string key, string filePath, int loops = 1, int volume = 100) =>
+        Connected is { } s && s.Music.PlayEffect(key, filePath, loops, volume) && Current(s);
+    public void SetEffectVolume(string key, int volume) => Connected?.Music.UpdateEffect(key, volume);
+    public void StopEffect(string key) => Connected?.Music.UpdateEffect(key, null);
 
     public async ValueTask DisposeAsync()
     {

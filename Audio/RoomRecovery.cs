@@ -45,7 +45,12 @@ public sealed partial class CatRtcEngine
             noCapture = check && pump is { Active: true } && ReferenceEquals(previous, pump) &&
                 input == captured && s.WantsCapture(Interlocked.Read(ref s.Intent)) ? noCapture + 1 : 0;
             (last, rendered, captured, previous) = (now, output, input, pump);
-            if (noRender >= 2 || noCapture >= 2)
+            if (check && s.Audio.EndpointChanged(_inputId, _outputId))
+            {
+                RepairDevice(s, true);
+                noRender = noCapture = 0;
+            }
+            else if (noRender >= 2 || noCapture >= 2)
             {
                 RepairDevice(s, noRender >= 2);
                 noRender = noCapture = 0;

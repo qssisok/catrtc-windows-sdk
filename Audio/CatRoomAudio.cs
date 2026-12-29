@@ -5,7 +5,7 @@ using NAudio.Wave;
 namespace Keke.CatRTC.Net.Audio;
 
 /// <summary>Room media uses independent WASAPI clients. Listening never opens the microphone.</summary>
-internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
+internal sealed partial class CatRoomAudio(Action<Exception> onError) : IRoomAudio
 {
     private const int FrameLength = RoomEchoCanceller.FrameLength;
     private readonly object _lifecycle = new();
@@ -82,6 +82,7 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
             _outputChannels = format.Channels is 1 or 2 ? format.Channels : null;
             HadRenderCallback = false;
             _route = FormFactor(device);
+            _activeOutputId = device.ID;
             try
             {
                 var output = new WasapiOut(device, AudioClientShareMode.Shared, true, 20);
@@ -111,6 +112,9 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
             using var info = device.AudioClient;
             _inputRate = info.MixFormat.SampleRate;
             _input = FormFactor(device);
+            _activeInputId = device.ID;
+            _usbCapture = IsUsb(device);
+            _profile = profile;
             var frame = new short[FrameLength];
             int filled = 0;
             try
@@ -118,8 +122,7 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
                 var capture = new WasapiCapture(device, true, 20);
                 _capture = capture;
                 capture.WaveFormat = new WaveFormat(48000, 16, 1);
-                var echo = RoomEchoCanceller.Create(profile, _route, _playout.WaveFormat.Channels);
-                _playout.Echo = echo;
+                InstallProcessing(_preferences);
                 capture.RecordingStopped += DeviceStopped;
                 capture.DataAvailable += (_, data) =>
                 {
@@ -133,9 +136,14 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
                         if (filled != FrameLength) continue;
                         filled = 0;
                         Peak(ref _rawLevel, Level(frame));
-                        echo?.ProcessCapture(frame);
-                        Peak(ref _micLevel, Level(frame));
-                        if (ReferenceEquals(capture, _capture)) sendFrame(frame);
+                        lock (_processing)
+                        {
+                            if (!ReferenceEquals(capture, _capture)) return;
+                            _playout.Echo?.ProcessCapture(frame);
+                            _measured = true;
+                            Peak(ref _micLevel, Level(frame));
+                            sendFrame(frame);
+                        }
                     }
                 };
                 capture.StartRecording();
@@ -170,8 +178,15 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
             var capture = _capture;
             _capture = null;
             if (capture is null) return;
-            var echo = _playout.Echo;
-            _playout.Echo = null;
+            RoomEchoCanceller? echo;
+            lock (_processing)
+            {
+                echo = _playout.Echo;
+                _playout.Echo = null;
+                _policy = null;
+                _measured = false;
+                _playout.SetDirect(false);
+            }
             capture.RecordingStopped -= DeviceStopped;
             // Dispose joins NAudio's capture thread before releasing its DSP state.
             try { capture.Dispose(); }
@@ -255,8 +270,6 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
         {
             internal bool Muted;
             internal int Volume = 100;
-            internal int? Level;
-            internal long Frames;
         }
 
         private Listener For(string uid)
@@ -285,12 +298,22 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
         {
             lock (_tracks)
             {
-                var user = For(uid);
-                var sample = new CatRemoteAudioSample(uid, frames, level,
-                    _muted || user.Muted, user.Volume, user.Frames, user.Level);
-                user.Frames = 0;
-                user.Level = null;
-                return sample;
+                // A UID can have several publications. Keep pending render meters on
+                // the queues so removing one SID also removes only that SID's peak.
+                if (!_users.TryGetValue(uid, out var user))
+                    return new CatRemoteAudioSample(uid, frames, level, _muted, 100, 0, null);
+                long rendered = 0;
+                int? peak = null;
+                foreach (var queue in _tracks.Values)
+                {
+                    if (queue.User != user) continue;
+                    rendered += queue.Frames;
+                    if (queue.Level is int value) peak = Math.Max(peak ?? 0, value);
+                    queue.Frames = 0;
+                    queue.Level = null;
+                }
+                return new CatRemoteAudioSample(uid, frames, level,
+                    _muted || user.Muted, user.Volume, rendered, peak);
             }
         }
         internal volatile RoomEchoCanceller? Echo;
@@ -301,6 +324,7 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
         private long _frames;
         public WaveFormat WaveFormat { get; private set; } = new(48000, 16, 1);
         private RoomMusic? _music;
+        internal void SetDirect(bool direct) => _music?.SetDirect(direct);
         private Func<bool>? _headphones, _sending;
 
         // Called before WASAPI opens. Hardware can resample the negotiated PCM format.
@@ -333,8 +357,6 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
                 if (!_tracks.Remove(id, out var removed)) return;
                 var user = removed.User;
                 if (_tracks.Values.Any(q => q.User == user)) return;
-                user.Frames = 0;
-                user.Level = null;
                 if (!user.Muted && user.Volume == 100) _users.Remove(removed.Uid);
             }
         }
@@ -357,11 +379,6 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
                 {
                     _users.Clear();
                     _muted = false;
-                }
-                foreach (var user in _users.Values)
-                {
-                    user.Frames = 0;
-                    user.Level = null;
                 }
                 TakeMeters();
             }
@@ -430,7 +447,14 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
         {
             internal readonly Listener User = user;
             internal readonly string Uid = uid;
-            internal void Flush() => _size = 0;
+            internal long Frames;
+            internal int? Level;
+            internal void Flush()
+            {
+                _size = 0;
+                Frames = 0;
+                Level = null;
+            }
             private readonly short[] _ring = new short[12 * FrameLength * channels];
             private int _head, _size;
 
@@ -458,8 +482,8 @@ internal sealed class CatRoomAudio(Action<Exception> onError) : IRoomAudio
                     if (++_head == _ring.Length) _head = 0;
                 }
                 _size -= n;
-                User.Frames += n / channels;
-                User.Level = Math.Max(User.Level ?? 0, Level(part));
+                Frames += n / channels;
+                Level = Math.Max(Level ?? 0, CatRoomAudio.Level(part));
                 return n;
             }
         }

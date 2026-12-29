@@ -12,7 +12,13 @@ internal sealed class RoomEchoCanceller : IDisposable
     private const int QueueLength = 12;
     private readonly int _renderSize;
     private readonly short[] _queue;
-    private readonly bool _echo;
+    private readonly bool _echo, _ans, _agc, _speaker;
+    private readonly CatCaptureGuard _guard = new();
+    private int _music, _feedback;
+    private float _gain = 1;
+    public bool GainActive { get; private set; }
+    internal bool TakeMusic() => Interlocked.Exchange(ref _music, 0) != 0;
+    internal bool TakeFeedback() => Interlocked.Exchange(ref _feedback, 0) != 0;
     private long _lastRender;
     public int RenderChannels { get; }
     public bool SuppressionActive { get; private set; }
@@ -28,31 +34,32 @@ internal sealed class RoomEchoCanceller : IDisposable
         1 => false, 2 => true, _ => null
     };
 
-    internal RoomEchoCanceller(bool echo = true, int renderChannels = 1)
+    internal RoomEchoCanceller(bool echo = true, int renderChannels = 1, bool ans = true, bool agc = false, bool speaker = false)
     {
         if (renderChannels is not (1 or 2)) throw new ArgumentOutOfRangeException(nameof(renderChannels));
-        _echo = echo;
+        (_echo, _ans, _agc, _speaker) = (echo, ans, agc, speaker);
         _residual = echo ? new RoomResidualEcho() : null;
-        _speech = echo ? new RoomSpeechGuard() : null;
+        // The double-talk reconstruction filter is calibrated to the AEC + NS delay.
+        _speech = echo && ans ? new RoomSpeechGuard() : null;
         RenderChannels = renderChannels;
         _renderSize = FrameLength * renderChannels;
         _queue = new short[QueueLength * _renderSize];
         _render = AudioFrame.Create(48000, renderChannels, FrameLength);
         // One APM handles AEC and WebRTC's adaptive spectral noise estimator together.
         // No AGC or high pass in the music path. Accompaniment is mixed after this stage.
-        _module = new AudioProcessingModule(echoCancellation: echo, noiseSuppression: true);
-        _neural = RoomNeuralSuppressor.TryCreate();
+        _module = new AudioProcessingModule(echoCancellation: echo, noiseSuppression: ans);
+        _neural = ans ? RoomNeuralSuppressor.TryCreate() : null;
     }
 
     internal static RoomEchoCanceller? Create(CatAudioProfile profile, string? route, int channels) =>
-        profile == CatAudioProfile.StudioDirect ? null : new(ShouldEnable(profile, route), channels);
+        new CapturePreferences().Resolve(profile, null, route, false).Create(channels);
     private int _head, _count;
     // Report active only after successful processing with a recent render reference.
     private volatile int _framesWithoutReference = QueueLength;
     public bool Active => _framesWithoutReference < QueueLength;
 
     internal static bool ShouldEnable(CatAudioProfile profile, string? route) =>
-        profile != CatAudioProfile.StudioDirect && route is not ("headphones" or "earpiece");
+        new CapturePreferences().Resolve(profile, null, route, false).Aec;
 
     // The mixer can be read in arbitrary sample counts. Overflow drops only
     // complete 10 ms blocks so the next native call is always frame aligned.
@@ -108,16 +115,47 @@ internal sealed class RoomEchoCanceller : IDisposable
             _module.ProcessReverseStream(_render);
             processedReference = true;
         }
+        _guard.Process(samples, _speaker);
+        if (_guard.MusicDetected) Interlocked.Exchange(ref _music, 1);
+        if (_guard.FeedbackSuppressed) Interlocked.Exchange(ref _feedback, 1);
         _speech?.Capture(samples, processedReference);
-        samples.CopyTo(_capture.DataMutable);
-        _module.ProcessStream(_capture);
-        _capture.Data.CopyTo(samples);
+        if (_echo || _ans)
+        {
+            samples.CopyTo(_capture.DataMutable);
+            _module.ProcessStream(_capture);
+            _capture.Data.CopyTo(samples);
+        }
         _residual?.Process(samples, processedReference);
         _speech?.Protect(samples);
-        if (_neural?.Process(samples) == true) Interlocked.Exchange(ref _processed, 2);
+        if (_neural?.Process(samples, _guard.MusicDetected) == true) Interlocked.Exchange(ref _processed, 2);
         else Interlocked.CompareExchange(ref _processed, 1, 0);
-        SuppressionActive = true;
+        SuppressionActive = _ans;
+        GainActive = _agc && !_guard.MusicDetected && !_guard.FeedbackSuppressed;
+        if (GainActive) AdjustVoiceGain(samples);
+        else _gain = 1;
         _framesWithoutReference = processedReference ? 0 : Math.Min(QueueLength, _framesWithoutReference + 1);
+    }
+
+    // Apply bounded, smoothed AGC only to voice. Never amplify the noise floor.
+    private void AdjustVoiceGain(Span<short> pcm)
+    {
+        double energy = 0;
+        int peak = 1;
+        foreach (short sample in pcm)
+        {
+            energy += (double)sample * sample;
+            peak = Math.Max(peak, Math.Abs((int)sample));
+        }
+        float rms = (float)Math.Sqrt(energy / FrameLength);
+        float target = rms < 180 ? 1 : Math.Clamp(3500f / rms, .5f, 2f);
+        float ceiling = 31000f / peak;
+        float next = Math.Min(ceiling, _gain + (target - _gain) * (target < _gain ? .30f : .025f));
+        for (int i = 0; i < FrameLength; ++i)
+        {
+            float gain = Math.Min(ceiling, _gain + (next - _gain) * (i + 1) / FrameLength);
+            pcm[i] = (short)MathF.Round(pcm[i] * gain);
+        }
+        _gain = next;
     }
 
     public void Dispose()

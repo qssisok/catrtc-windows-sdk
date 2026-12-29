@@ -42,7 +42,7 @@ internal sealed class RoomNeuralSuppressor : SafeHandleZeroOrMinusOneIsInvalid
         return null;
     }
 
-    internal bool Process(Span<short> samples)
+    internal bool Process(Span<short> samples, bool music = false)
     {
         // RNNoise expects PCM-scale floats and has one frame of overlap-add latency.
         double energy = 0;
@@ -59,7 +59,8 @@ internal sealed class RoomNeuralSuppressor : SafeHandleZeroOrMinusOneIsInvalid
         // the speech model classifies singing as non-speech.
         float level = Math.Clamp(((float)Math.Sqrt(energy / Frame) - 100) / 450, 0, 1);
         _protection = valid ? Math.Max(_protection * .93f, Math.Max(level, Math.Clamp(vad * 1.6f, 0, 1))) : 1;
-        float target = .22f + .68f * _protection;
+        // Continue warming the model and preserve its one-frame latency in music passages.
+        float target = music ? 1f : .22f + .68f * _protection;
         for (int i = 0; i < Frame; ++i)
         {
             float dry = _dry + (target - _dry) * (i + 1) / Frame;

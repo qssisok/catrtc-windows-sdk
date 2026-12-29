@@ -9,11 +9,13 @@ internal sealed class RoomMusic
 {
     private const int Rate = 48000;
     private readonly object _gate = new();
+    private readonly RoomEffects _shortEffects = new();
     private readonly RoomVoiceEffects _effects = new();
     private readonly QueuePcm _toEncoder = new(12 * 480 * 2), _toHeadset = new(4 * 480);
     private short[]? _music;
     private int _cursor, _loops;
     private long _generation;
+    private bool _direct;
     private bool _paused, _ear, _monitorRendered, _publishing;
     private int _local = 80, _publish = 80, _monitor = 50, _voiceEpoch;
     private int? _channels, _voiceLevel;
@@ -46,15 +48,15 @@ internal sealed class RoomMusic
     }
 
     // Parse before swapping clips. A malformed or unsupported file leaves the current song intact.
-    public static short[] Load(string file)
+    public static short[] Load(string file, int maxSeconds = 600)
     {
         using var reader = new WaveFileReader(file);
         var fmt = reader.WaveFormat;
         if (fmt.Encoding != WaveFormatEncoding.Pcm || fmt.BitsPerSample != 16 || fmt.Channels is < 1 or > 2 ||
             fmt.SampleRate is < 8000 or > 96000 || fmt.BlockAlign != 2 * fmt.Channels ||
             reader.Length <= 0 || reader.Length % fmt.BlockAlign != 0 ||
-            reader.Length > 600L * fmt.SampleRate * fmt.BlockAlign)
-            throw new InvalidDataException("Expected a mono/stereo PCM16 WAV up to 10 minutes.");
+            reader.Length > (long)maxSeconds * fmt.SampleRate * fmt.BlockAlign)
+            throw new InvalidDataException("Expected a mono/stereo PCM16 WAV within the duration limit.");
         ISampleProvider source = reader.ToSampleProvider();
         if (fmt.SampleRate != Rate) source = new WdlResamplingSampleProvider(source, Rate);
         if (fmt.Channels == 1) source = new MonoToStereoSampleProvider(source);
@@ -71,6 +73,25 @@ internal sealed class RoomMusic
         if (filled == 0 || filled % 2 != 0) throw new InvalidDataException("Empty or incomplete WAV.");
         if (filled < pcm.Length) Array.Resize(ref pcm, filled);
         return pcm;
+    }
+
+    internal bool PlayEffect(string key, string path, int loops, int volume)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return false;
+        RoomEffects.Clip? slot;
+        lock (_gate) slot = _shortEffects.Reserve(key, loops, volume);
+        if (slot == null) return false;
+        short[]? clip = null;
+        try { clip = Load(path, 30); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or
+            FormatException or ArgumentException or InvalidOperationException or NotSupportedException or OverflowException)
+        { /* Drop the failed reservation below. */ }
+        lock (_gate) return _shortEffects.Finish(slot, clip);
+    }
+
+    internal void UpdateEffect(string key, int? volume)
+    {
+        lock (_gate) _shortEffects.Update(key, volume);
     }
 
     public long BeginLoad() => Interlocked.Increment(ref _generation);
@@ -146,6 +167,18 @@ internal sealed class RoomMusic
         }
     }
 
+    internal void SetDirect(bool direct)
+    {
+        lock (_gate)
+        {
+            if (_direct == direct) return;
+            _direct = direct;
+            Interlocked.Add(ref _voiceEpoch, 2);
+            _effects.Clear();
+            Monitor(false, false);
+        }
+    }
+
     public void Effects(CatVoiceEffect? voice = null, CatReverb? reverb = null)
     {
         lock (_gate)
@@ -183,6 +216,7 @@ internal sealed class RoomMusic
             Interlocked.Increment(ref _generation);
             if (drop)
             {
+                _shortEffects.StopAll();
                 Stop();
                 MuteVoice(false);
             }
@@ -196,12 +230,12 @@ internal sealed class RoomMusic
         {
             if (_ear && !headphones) Monitor(false, false);
             if (_toHeadset.Count != 0 && _monitor > 0) _monitorRendered = true;
-            if (_music == null && _toHeadset.Count == 0) return 0;
-            int valid = 0;
+            int valid = _shortEffects.Render(mix, channels);
+            if (_music == null && _toHeadset.Count == 0) return valid;
             for (int i = 0; i < mix.Length; i += channels)
             {
                 int monitor = _toHeadset.Read() * _monitor / 100;
-                if (monitor != 0) valid = i + channels;
+                if (monitor != 0) valid = Math.Max(valid, i + channels);
                 int l = 0, r = 0;
                 if (_music is { } source && !_paused)
                 {
@@ -212,7 +246,7 @@ internal sealed class RoomMusic
                         _toEncoder.Write((short)l);
                         _toEncoder.Write((short)r);
                     }
-                    if (_local > 0) valid = i + channels;
+                    if (_local > 0) valid = Math.Max(valid, i + channels);
                     if (_cursor == source.Length)
                     {
                         _cursor = 0;
@@ -239,7 +273,7 @@ internal sealed class RoomMusic
             if (VoiceMuted || epoch != VoiceEpoch) voice.Clear();
             else
             {
-                _effects.Process(voice, _effect, _reverb);
+                if (!_direct) _effects.Process(voice, _effect, _reverb);
                 _voiceLevel = Math.Max(_voiceLevel ?? 0, CatRoomAudio.Level(voice));
             }
             bool music = _publish > 0 && _toEncoder.Count > 0;
@@ -286,8 +320,8 @@ internal sealed class RoomMusic
                 BgmLocalVolume = _local, BgmPublishVolume = _publish,
                 BgmPublishing = active && _publishing,
                 EarMonitoring = active && _ear && _monitorRendered,
-                VoiceEffect = _effect.ToString().ToLowerInvariant(),
-                Reverb = _reverb.ToString().ToLowerInvariant(),
+                VoiceEffect = _direct ? "original" : _effect.ToString().ToLowerInvariant(),
+                Reverb = _direct ? "off" : _reverb.ToString().ToLowerInvariant(),
                 TxChannels = active ? _channels : null
             };
             _voiceLevel = _channels = null;

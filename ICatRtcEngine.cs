@@ -12,7 +12,7 @@ public enum CatAudioProfile
 {
     VoiceChat,    // 48kHz 1ch, 48kbps VOIP, DTX=on
     MusicStereo,  // 48kHz 2ch, 128kbps AUDIO, 人声/伴奏双轨分离混音
-    StudioDirect  // 48kHz 2ch, 192kbps AUDIO CBR, 声卡机架原声直通(3A与高通滤波全关)
+    StudioDirect  // 48kHz 2ch, 192kbps AUDIO CBR, 外部采集与输出条件允许时声卡直通
 }
 
 public enum CatVoiceEffect { Original, Bright, Deep }
@@ -76,6 +76,10 @@ public interface ICatRtcEngine : IAsyncDisposable
 
     Task<bool> SetRoleTypeAsync(CatRole role);
     bool SetAudioProfile(CatAudioProfile profile);
+    /// <summary>auto, direct or processed. Bypass requires a confirmed external capture and protected output.</summary>
+    bool SetSoundCardMode(string mode) => false;
+    /// <summary>Software preferences. Open speakers and unknown routes retain echo protection.</summary>
+    bool SetAudio3A(bool aec, bool ans, bool agc) => false;
     /// <summary>Music and studio uplink preference. Set before joining, default true.</summary>
     bool SetMusicStereoEnabled(bool enabled) => false;
 

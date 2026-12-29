@@ -3,6 +3,9 @@ namespace Keke.CatRTC.Net.Audio;
 /// <summary>Device boundary. A room owns and disposes exactly one audio session.</summary>
 internal interface IRoomAudio : IDisposable
 {
+    bool ConfigureProcessing(CapturePreferences preferences) => true;
+    bool EndpointChanged(string? inputId, string? outputId) => false;
+    CaptureDiagnostics? TakeDiagnostics() => null;
     bool Capturing { get; }
     bool AecEnabled { get; }
     bool? NsEnabled => Capturing ? Output.Echo?.SuppressionActive : null;

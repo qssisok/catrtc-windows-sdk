@@ -1,6 +1,6 @@
 # CatRTC Windows SDK
 
-**Keke.CatRTC.Net 1.8.0 · .NET 8 · Windows x64**
+**Keke.CatRTC.Net 1.9.0 · .NET 8 · Windows x64**
 
 在 Windows 桌面应用中加入 CatRTC 语聊房，收听远端音轨，获得麦位授权后发布麦克风音频。与 Android、iOS 同房时，各端使用同一 AppID、同一业务房间 ID、同一服务商和一致的房间加密配置，每个终端使用独立的 UID 和短期 Token。
 
@@ -13,7 +13,7 @@
 ~~~powershell
 if (!(Test-Path .\nuget.config)) { dotnet new nugetconfig }
 dotnet nuget add source https://qssisok.github.io/catrtc-ios-sdk/nuget/index.json --name CatRTC --configfile .\nuget.config
-dotnet add package Keke.CatRTC.Net --version 1.8.0
+dotnet add package Keke.CatRTC.Net --version 1.9.0
 ~~~
 
 NuGet 会还原 Livekit.Rtc.Dotnet 0.1.8 和 NAudio、NAudio.Wasapi、NAudio.Asio 2.2.1。部署时保留 `dotnet publish -c Release -r win-x64` 的完整输出，包括 `livekit_ffi.dll`、`catrtc_livekit_ffi.dll` 和 `catrtc_rnnoise.dll`。也可从 [GitHub Releases](https://github.com/qssisok/catrtc-windows-sdk/releases) 下载对应版本的 nupkg，按 SHA256SUMS 校验后加入本地 NuGet 源。
@@ -98,6 +98,32 @@ finally
 - **长会话**在进房前订阅 `OnTokenPrivilegeWillExpire`。收到提醒后调用 `await rtc.RenewTokenAsync()`，SDK 会重新向取票函数请求业务 Token，换发媒体凭证并更新遥测和到期提醒。旧接口 `rtc.RefreshAuthInfo(newToken)` 仅接收同会话的媒体凭证。媒体重连由 LiveKit 管理。房间或密钥变化时应退房后重新进房。
 - 事件可能在工作线程触发。更新界面时切回 UI 线程，避免阻塞回调。切房前等待 `LeaveChannelAsync()` 完成，最终释放引擎后再释放网关。
 
+## 1.9.0 · 主播声卡和 3A
+
+从 1.8.0 升级时先升级网关和水晶球，再更新 SDK 并重新编译宿主。沿用原有进房及麦位接口。
+
+在上麦前选好系统设备。若声卡硬件已经完成降噪、回声和增益处理，适合使用耳机监听并请求直通。应用可在通话中修改处理偏好，不必重新进房。
+
+~~~csharp
+// 进房前选择专业编码档位
+rtc.SetAudioProfile(CatAudioProfile.StudioDirect);
+rtc.SetSoundCardMode("auto");
+
+// 确认使用外接声卡和耳机后，可手动请求直通
+bool accepted = rtc.SetSoundCardMode("direct");
+
+// 声卡只提供采集时，改用软件处理。以下为另一种选择
+rtc.SetSoundCardMode("processed");
+rtc.SetAudio3A(aec: true, ans: true, agc: false);
+~~~
+
+- `auto` 仅在专业档、线路或数字输入以及耳机、线路或数字输出时启用直通。若设备只标为普通麦克风，明确请求 `direct` 且系统能确认是 USB 输入时也可直通。只连接 USB 播放设备、已知内置话筒、扬声器外放或输出类型不明均不满足直通条件。部分驱动隐藏 USB 控制器信息，此时采用软件处理。不要把线路输出接外放后开启直通。
+- `SetSoundCardMode` 和 `SetAudio3A` 返回 true 只表示设置已受理。直通时跳过 SDK 的回声消除、降噪、自动增益及人声修饰，仍执行麦位权限、闭麦和伴奏混音。当前采集为单声道 PCM，伴奏和上行可双声道。系统驱动、硬件和编码仍可处理信号。
+- 处理模式默认开启降噪，语音档默认开启 AGC。自动回声处理默认在耳机、听筒关闭。在外放和无法确认的输出上，即使请求关闭 AEC 也保留保护。持续周期信号可减轻神经降噪并暂停自动增益。持续、响亮且能量集中在单个频率的声音可能触发窄带抑制，须在实际设备验证误触发和残余反馈。
+- 跟随系统默认设备时，SDK 定期检查实际端点变化，按原闭麦意愿和发布授权恢复。手动指定的输入不可用时只尝试原设备，避免擅自开启另一支麦克风。手动切换端点仍需先退房。
+- 在 `OnMediaSample` 中核对 `SoundCardMode`、`ExternalInput`、`SoundCardDirect`、`AecEnabled`、`NsEnabled`、`AgcEnabled`。有采集帧时，`AgcEnabled` 表示当前链路是否启用了自动增益。静音或音乐保护期间即使暂时不提升音量，已启用的 AGC 仍显示为开启。直通时 AGC 关闭，`MusicDetected` 和 `FeedbackSuppressed` 因跳过检测而留空。无采集帧时，3A 和检测结果均留空。
+- 在房间内调用 `rtc.PlayEffect("gift", wavPath, loops: 1, volume: 70)` 播放仅本端可听的短音效。支持 PCM16 单声道或立体声 WAV，8 至 96 kHz，最长 30 秒，最多同时 8 个键，-1 表示循环。用 `SetEffectVolume("gift", 40)` 或 `StopEffect("gift")` 调整或停止。文件解码同步执行，建议在非 UI 线程调用。下麦和房间关闭清理音效。
+
 ## 1.8.0 弱网保护与水晶球补报
 
 - 无需更改入房接口。建议先升级网关，再更新 SDK 并重新编译宿主。应用仍使用同一 AppID 和业务房间 ID，AppSecret 仅用于服务端签发短期票据。
@@ -124,6 +150,8 @@ bool restored = rtc.SetMuteRemoteAudioStream("1002", false);
 
 调节只影响当前听众，取值是 0 至 100 的线性音量，默认 100。例中恢复后音量为 25。全局和个人静音任何一个为真都不播放该路，静音期间继续解码。操作返回 `false` 表示未入房、UID 无效、指向自己或音量超出范围。可以在收到音轨前设置，换轨、重连和设备恢复时沿用该房间的选择，离房时清空。
 
+收到远端整轨静音信令时，SDK 清除该轨待播音频、本次采样的解码和渲染电平。若该 UID 没有其他活动音轨，下一次 `RemoteAudio` 采样的帧数为 0，电平与声道数为空。`RemoteAudio.Muted` 只表示当前听众的播放静音设置。远端恢复发布不会覆盖听众设置。仅关人声、继续推送伴奏时仍采样该音轨。
+
 ## 授权与重连
 
 - 网关每次取票、查询路由、上报连接失败时都会调用 `BusinessTicketProvider`，通过 HTTPS 发送短期业务票。水晶球使用 RTC 票据。开发联调的 `developmentSeat` 只在未配置业务票的隔离网关生效。
@@ -139,7 +167,7 @@ bool restored = rtc.SetMuteRemoteAudioStream("1002", false);
 
 - 在 Windows 隐私设置中允许桌面应用使用麦克风。进房需要有效输出设备，开麦还需要可用输入设备。遇到 `1001` 检查权限，遇到 `1002` 检查设备状态、占用和音频格式。
 - 房间内以 48 kHz PCM 处理人声和伴奏，本机的共享端点格式取决于设备。手工创建配置时默认使用 `MusicStereo`。需要覆盖网关档位时，在进房前调用 `rtc.SetAudioProfile(CatAudioProfile.MusicStereo)`。
-- **共享外放路径启用 WebRTC 回声消除（AEC）。** 以送往输出端的最终单声道或双声道混音为参考，丢弃过期参考。后级在 180 ms 内搜索残留回声的延迟，只有远端占主导且相关性强时才衰减残留。近端说话时快速释放衰减。系统用多帧播放参考跟踪最多四条反射路径。检测到双讲且近端声音持续被过度压低时，从麦克风帧减去匹配的延迟播放分量，再根据实测衰减与对齐后的处理结果平滑混合。参考过期后清除保护状态。耳机和听筒旁路 AEC。语音和音乐档对麦克风使用 WebRTC 自适应降噪，随后运行本地 RNNoise 神经网络。每帧 480 个单声道样本，按语音概率和近端能量与对齐后的原声混合，增加 10 ms 算法延迟。模型无法加载时保留 WebRTC 降噪。SDK 未额外开启 WebRTC 自动增益和高通滤波。RNNoise 自带的高通预处理仍然生效。伴奏在处理后混入，`StudioDirect` 旁路 AEC 和降噪。蓝牙设备的实际模式和音质取决于系统、驱动和设备。
+- **共享外放路径启用 WebRTC 回声消除（AEC）。** 以送往输出端的最终单声道或双声道混音为参考，丢弃过期参考。后级在 180 ms 内搜索残留回声的延迟，只有远端占主导且相关性强时才衰减残留。近端说话时快速释放衰减。系统用多帧播放参考跟踪最多四条反射路径。检测到双讲且近端声音持续被过度压低时，从麦克风帧减去匹配的延迟播放分量，再根据实测衰减与对齐后的处理结果平滑混合。参考过期后清除保护状态。耳机和听筒默认旁路 AEC。语音和音乐档对麦克风使用 WebRTC 自适应降噪，随后运行本地 RNNoise 神经网络。每帧 480 个单声道样本，按语音概率和近端能量与对齐后的原声混合，增加 10 ms 算法延迟。模型无法加载时保留 WebRTC 降噪。SDK 未额外开启 WebRTC 自动增益和高通滤波。RNNoise 自带的高通预处理仍然生效。伴奏在处理后混入，确认声卡直通时才旁路 AEC 和降噪。蓝牙设备的实际模式和音质取决于系统、驱动和设备。
 
 ## 弱网与恢复
 
@@ -239,6 +267,6 @@ Windows x64 自动测试用延迟和反射路径模拟外放回声，分别测�
 
 ## 从源码构建
 
-在仓库根目录使用 Python 3.12 运行 `python NativeAudio/prepare.py artifacts/native Keke.CatRTC.Net.1.8.0.nupkg`，从已下载的版本包恢复原生库并校验 SHA-256。省略最后一个参数时使用已认证的 GitHub CLI 下载锁定的构建产物，过期后改从对应 Release 恢复。再执行 `dotnet pack CatRTC.Net.csproj -c Release -o artifacts`。
+在仓库根目录使用 Python 3.12 运行 `python NativeAudio/prepare.py artifacts/native Keke.CatRTC.Net.1.9.0.nupkg`，从已下载的版本包恢复原生库并校验 SHA-256。省略最后一个参数时使用已认证的 GitHub CLI 下载锁定的构建产物，过期后改从对应 Release 恢复。再执行 `dotnet pack CatRTC.Net.csproj -c Release -o artifacts`。
 
 [原生构建流程](.github/workflows/native-audio.yml) 固定了上游 LiveKit 提交、Rust 工具链、WebRTC 压缩包和 [Xiph RNNoise v0.1](https://github.com/xiph/rnnoise/tree/v0.1) 源码校验值。模型编译在独立的本地库内，无需运行时下载。`NativeAudio/` 包含修改源码、构建和校验脚本。NuGet 的 `build-spec/` 和 `licenses/` 包含对应代码、构建信息和第三方许可。`osx-arm64` 运行库仅供相同 .NET 媒体核心联调，Windows 端点仍须在 Windows 上验证。

@@ -149,7 +149,27 @@ internal static class RoomSmoke
         Console.WriteLine("PASS voice-only mute during suspended capture retained after recovery");
         foreach (var (sender, listener) in new[] { (a, b), (b, a) })
         {
+            var firstMuted = new TaskCompletionSource<CatMediaSample>(TaskCreationOptions.RunContinuationsAsynchronously);
+            bool muted = false;
+            void MuteChanged(string uid, bool value)
+            {
+                if (uid == sender.Uid) muted = value;
+            }
+            void ReadFirst(CatMediaSample sample)
+            {
+                if (muted) firstMuted.TrySetResult(sample);
+            }
+            listener.Engine.OnRemoteAudioMuted += MuteChanged;
+            listener.Engine.OnMediaSample += ReadFirst;
             Check(await sender.Engine.SetMicrophoneMutedAsync(true).WaitAsync(ct), "Mute");
+            var silent = await firstMuted.Task.WaitAsync(TimeSpan.FromSeconds(8), ct);
+            listener.Engine.OnRemoteAudioMuted -= MuteChanged;
+            listener.Engine.OnMediaSample -= ReadFirst;
+            Check(silent is { DecodedFrames: 0, DecodedLevel: null } &&
+                silent.RemoteAudio.SingleOrDefault() is { Muted: false, DecodedFrames: 0, AudioLevel: null,
+                    RxChannels: null, RenderedFrames: 0, RenderedLevel: null },
+                "First sample after publication mute must drop old peaks without changing listener mute");
+            Console.WriteLine($"PASS {listener.Uid} first sample after remote mute, no stale levels or frames");
             await VerifyAsync(sender, listener, false, true, ct);
             Check(await sender.Engine.SetMicrophoneMutedAsync(false).WaitAsync(ct), "Unmute");
             await VerifyAsync(sender, listener, true, true, ct);
@@ -244,8 +264,15 @@ internal static class RoomSmoke
             await UntilAsync(() => a.Last is { BgmState: "paused", BgmPublishing: false,
                 BgmPositionMs: 250, Muted: true }, ct);
             long songs = b.Device.SongBlocks, voices = b.Device.Recognized;
+            Check(a.Engine.SetSoundCardMode("processed") && a.Engine.SetAudio3A(true, true, false),
+                "in-room processing preference");
+            Check(a.Engine.PlayEffect("gift", path, -1, 40), "local effect during voice mute");
+            a.Engine.SetEffectVolume("gift", 70);
             await Task.Delay(1000, ct);
-            Check(songs == b.Device.SongBlocks && voices == b.Device.Recognized, "pause or vocal mute leaked");
+            a.Engine.StopEffect("gift");
+            Check(songs == b.Device.SongBlocks && voices == b.Device.Recognized, "pause, vocal mute or effect leaked");
+            Check(a.Engine.SetSoundCardMode("auto"), "return to auto");
+            Console.WriteLine("PASS local-only sound effects and in-room mode changes during voice mute");
             a.Engine.ResumeAudioMixing();
             await UntilAsync(() => b.Device.SongBlocks > songs + 25, ct);
             a.Engine.AdjustAudioMixingPublishVolume(0);

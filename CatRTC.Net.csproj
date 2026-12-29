@@ -13,11 +13,11 @@
 
     <!-- NuGet Package Publishing Metadata -->
     <PackageId>Keke.CatRTC.Net</PackageId>
-    <Version>1.8.0</Version>
+    <Version>1.9.0</Version>
     <Authors>Keke Audio Team</Authors>
     <Company>Shanghai Bilby Network Technology Co., Ltd.</Company>
     <Product>CatRTC Windows SDK</Product>
-    <Description>CatRTC Windows voice rooms with WASAPI shared media audio, encrypted LiveKit tracks, seat controls and WebRTC statistics.</Description>
+    <Description>CatRTC Windows voice rooms with WASAPI shared media audio, encrypted LiveKit tracks, seat controls, external audio interface routing, configurable echo cancellation, noise suppression, automatic gain and WebRTC statistics.</Description>
     <PackageTags>rtc;webrtc;audio;opus;asio;wasapi;livekit;catrtc</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>

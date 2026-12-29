@@ -69,6 +69,7 @@ public static class CatRtcNetSpecTests
         VerifyChannelPolicy();
         VerifyRecoveryRules();
         MusicTests.Run();
+        SoundCardTests.Run();
         EchoCancellationTests.Run();
         AdaptiveTests.Run();
         VerifyRtpCounters();
@@ -216,6 +217,25 @@ public static class CatRtcNetSpecTests
         output.Reset(leave: true);
         output.Push("a4", new short[] { 1000 }, "alice");
         if (Mix() != 1000) throw new InvalidOperationException("UID settings leaked into a new room");
+        output.Reset(leave: true);
+        output.Set("alice", volume: 50);
+        output.Push("voice", new short[] { 24000, 24000 }, "alice");
+        output.Push("music", new short[] { 2000, 2000 }, "alice");
+        output.Push("bob", new short[] { 500, 500 }, "bob");
+        if (Mix() != 13500) throw new InvalidOperationException("Multiple publications not mixed");
+        output.Remove("voice");
+        var track = output.TakeUser("alice", 1, 45);
+        if (track is not { Muted: false, Volume: 50, RenderedFrames: 1 } ||
+            track.RenderedLevel != CatRoomAudio.Level(new short[] { 1000 }) || Mix() != 1500)
+            throw new InvalidOperationException("Muted SID leaked a peak or flushed another SID");
+        output.Remove("music");
+        if (output.TakeUser("alice", 0, null) is not { Muted: false, Volume: 50, RenderedFrames: 0, RenderedLevel: null } ||
+            output.TakeUser("bob", 2, 52) is not { RenderedFrames: 2, RenderedLevel: > 0 })
+            throw new InvalidOperationException("Publication mute changed local controls or peer meters");
+        output.Set("alice", true);
+        output.Remove("voice");
+        output.Push("voice", new short[] { 30000 }, "alice");
+        if (Mix() != 0) throw new InvalidOperationException("Reopened publication bypassed local mute");
     }
 
     private static void VerifyChannelPolicy()
@@ -472,6 +492,8 @@ public static class CatRtcNetSpecTests
             BgmPositionMs = 760, BgmLocalVolume = 25, BgmPublishVolume = 50, BgmPublishing = true,
             VoiceEffect = "deep", Reverb = "hall", EarMonitoring = false, TxChannels = 2,
             RequestedChannels = 2, PlayoutChannels = 1,
+            SoundCardMode = "direct", SoundCardDirect = false, ExternalInput = true,
+            AgcEnabled = false, MusicDetected = true, FeedbackSuppressed = false,
             TxTargetKbps = 96, NetworkState = "strained", NsEnabled = true, ConcealedSamples = 480,
             NeuralNsEnabled = true, JitterBufferMs = 38, JitterTargetMs = 40, RxNackCount = 3, TxRetransmitKbps = 4.5,
             RemoteAudio = new[] { new CatRemoteAudioSample("bob", 48000, 42, true, 75, 0, null) { RxChannels = 2 } }
@@ -484,6 +506,11 @@ public static class CatRtcNetSpecTests
             body.GetProperty("voice_effect").GetString() != "deep" || body.GetProperty("reverb").GetString() != "hall" ||
             body.GetProperty("ear_monitoring").GetBoolean() || body.GetProperty("tx_channels").GetInt32() != 2)
             throw new InvalidOperationException("Music telemetry wire mismatch");
+        if (body.GetProperty("sound_card_mode").GetString() != "direct" ||
+            body.GetProperty("sound_card_direct").GetBoolean() || !body.GetProperty("external_input").GetBoolean() ||
+            body.GetProperty("agc_enabled").GetBoolean() || !body.GetProperty("music_detected").GetBoolean() ||
+            body.GetProperty("feedback_suppressed").GetBoolean())
+            throw new InvalidOperationException("Sound card wire mismatch");
         if (body.GetProperty("tx_target_kbps").GetInt32() != 96 ||
             body.GetProperty("network_state").GetString() != "strained" ||
             !body.GetProperty("neural_ns_enabled").GetBoolean() || body.GetProperty("rx_nack_count").GetInt64() != 3 ||
@@ -516,7 +543,19 @@ public static class CatRtcNetSpecTests
 
         await gateway.ReportTelemetryAsync(session, "stats", sample with
         {
+            SoundCardDirect = true, NsEnabled = false, NeuralNsEnabled = false, AgcEnabled = false,
+            MusicDetected = null, FeedbackSuppressed = null
+        });
+        var direct = handler.Body;
+        if (!direct.GetProperty("sound_card_direct").GetBoolean() || direct.GetProperty("agc_enabled").GetBoolean() ||
+            direct.TryGetProperty("music_detected", out _) || direct.TryGetProperty("feedback_suppressed", out _))
+            throw new InvalidOperationException("Direct capture must omit unobserved detector fields.");
+
+        await gateway.ReportTelemetryAsync(session, "stats", sample with
+        {
             PlayoutChannels = null, TxChannels = 1, ChannelFallback = "server",
+            SoundCardMode = null, SoundCardDirect = null, ExternalInput = null,
+            AgcEnabled = null, MusicDetected = null, FeedbackSuppressed = null,
             TxTargetKbps = null, NetworkState = null, NsEnabled = null, ConcealedSamples = null,
             NeuralNsEnabled = null, JitterBufferMs = null, JitterTargetMs = null, RxNackCount = null, TxRetransmitKbps = null,
             RemoteAudio = new[] { sample.RemoteAudio[0] with { DecodedFrames = 0 } }
@@ -524,6 +563,8 @@ public static class CatRtcNetSpecTests
         var mono = handler.Body;
         if (mono.GetProperty("channel_fallback").GetString() != "server" ||
             mono.TryGetProperty("playout_channels", out _) ||
+            mono.TryGetProperty("sound_card_direct", out _) || mono.TryGetProperty("agc_enabled", out _) ||
+            mono.TryGetProperty("music_detected", out _) || mono.TryGetProperty("feedback_suppressed", out _) ||
             mono.TryGetProperty("tx_target_kbps", out _) || mono.TryGetProperty("network_state", out _) ||
             mono.TryGetProperty("neural_ns_enabled", out _) || mono.TryGetProperty("rx_nack_count", out _) ||
             mono.TryGetProperty("jitter_target_ms", out _) || mono.TryGetProperty("jitter_buffer_ms", out _) ||

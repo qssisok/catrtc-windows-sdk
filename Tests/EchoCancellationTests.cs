@@ -14,7 +14,7 @@ internal static class EchoCancellationTests
         if (!RoomEchoCanceller.ShouldEnable(CatAudioProfile.MusicStereo, "speaker") ||
             !RoomEchoCanceller.ShouldEnable(CatAudioProfile.VoiceChat, "display") ||
             RoomEchoCanceller.ShouldEnable(CatAudioProfile.MusicStereo, "headphones") ||
-            RoomEchoCanceller.ShouldEnable(CatAudioProfile.StudioDirect, "speaker"))
+            !RoomEchoCanceller.ShouldEnable(CatAudioProfile.StudioDirect, "speaker"))
             throw new InvalidOperationException("Incorrect speaker/isolated route AEC policy.");
 
         CheckReferenceLifecycle();
@@ -34,8 +34,8 @@ internal static class EchoCancellationTests
 
     private static void CheckNoiseAndSpeech()
     {
-        if (RoomEchoCanceller.Create(CatAudioProfile.StudioDirect, "speaker", 2) != null)
-            throw new InvalidOperationException("Processing must not enter studio direct.");
+        if (new CapturePreferences().Resolve(CatAudioProfile.StudioDirect, "line", "headphones", false).Create(2) != null)
+            throw new InvalidOperationException("Verified direct capture must bypass processing.");
         using var ns = RoomEchoCanceller.Create(CatAudioProfile.MusicStereo, "headphones", 2)!;
         var mic = new short[Frame];
         var input = new double[Frame * 100];

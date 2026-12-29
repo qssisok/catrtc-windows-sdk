@@ -75,6 +75,8 @@ internal sealed class RoomReceiver : IDisposable
     private readonly IRoomAudio _audio;
     private readonly object _gate = new();
     private bool _closed;
+    private bool _publicationMuted;
+    private int _period;
     private Action? _decoded;
     private long _frames;
     private int? _level, _channels;
@@ -87,6 +89,7 @@ internal sealed class RoomReceiver : IDisposable
         _decoded = decoded;
         Track = track;
         Publication = publication;
+        _publicationMuted = publication.IsMuted;
         Uid = uid;
         _audio = audio;
         _stream = new AudioStream(track, 48000, (uint)audio.Output.WaveFormat.Channels, frameSizeMs: 10, capacity: 10);
@@ -100,18 +103,35 @@ internal sealed class RoomReceiver : IDisposable
         });
     }
 
+    // Keep consuming AudioStream during mute so reopening cannot drain a queue of old PCM.
+    // This state belongs to the publication, independently of the listener's UID controls.
+    internal bool SetPublicationMuted(bool? signaled = null)
+    {
+        lock (_gate)
+        {
+            bool muted = signaled ?? Publication.IsMuted;
+            if (_closed || muted == _publicationMuted) return false;
+            _publicationMuted = muted;
+            Interlocked.Increment(ref _period);
+            _frames = 0;
+            _level = _channels = null;
+            _audio.Output.Remove(Publication.Sid);
+            return true;
+        }
+    }
+
     private void Receive(AudioFrame frame)
     {
+        var period = Volatile.Read(ref _period);
         var pcm = frame.Data;
         if (pcm.IsEmpty) return;
         int level = CatRoomAudio.Level(pcm);
         lock (_gate)
         {
-            if (_closed) return;
+            if (_closed || period != _period || _publicationMuted || Publication.IsMuted) return;
             // Silence is decoded audio too. Timestamp the callback before speaker or mute filtering.
             _decoded?.Invoke();
             _decoded = null;
-            if (Publication.IsMuted) return;
             _channels = frame.NumChannels is 1 or 2 ? frame.NumChannels : null;
             _audio.ObserveDecoded(Uid, pcm, frame.NumChannels);
             _frames += frame.SamplesPerChannel;
@@ -123,7 +143,8 @@ internal sealed class RoomReceiver : IDisposable
     {
         lock (_gate)
         {
-            var result = (_frames, _level, _channels);
+            var result = _closed || _publicationMuted || Publication.IsMuted
+                ? default : (_frames, _level, _channels);
             _channels = null;
             _frames = 0;
             _level = null;
