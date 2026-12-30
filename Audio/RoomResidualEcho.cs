@@ -13,14 +13,13 @@ internal sealed class RoomResidualEcho
     private int _cursor, _blocks;
     private float _gain = 1;
 
-    internal void Reference(ReadOnlySpan<short> play, int channels)
+    internal void Reference(ReadOnlySpan<float> play)
     {
-        int stride = Step * channels;
         for (int i = 0; i < Block; ++i)
         {
-            int sum = 0;
-            for (int k = i * stride; k < (i + 1) * stride; ++k) sum += play[k];
-            _far[_cursor + History] = _far[_cursor] = (float)sum / stride;
+            float sum = 0;
+            for (int k = i * Step; k < (i + 1) * Step; ++k) sum += play[k];
+            _far[_cursor + History] = _far[_cursor] = sum / Step;
             ++_cursor;
         }
         if (_cursor == History) _cursor = 0;

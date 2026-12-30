@@ -23,9 +23,13 @@ internal static class EchoCancellationTests
         CheckPath(57, reflection: true);
         CheckPath(90);
         CheckPath(57, reflection: true, channels: 2);
+        CheckPath(57, reflection: true, channels: 2, inverted: true);
         CheckPath(38, reflection: true, channels: 2, changing: true);
+        CheckReferenceFold();
         CheckResidualGuard();
         CheckDoubleTalkProtection();
+        CheckResidualGuard(true);
+        CheckDoubleTalkProtection(true);
         CheckLoudRender(0, true);
         CheckLoudRender(.3, false);
         CheckLoudRender(.06, false);
@@ -95,7 +99,7 @@ internal static class EchoCancellationTests
 
     // Use independent, time-varying broadband signals. Tones alone
     // cannot prove an adaptive filter has identified the acoustic delay.
-    private static void CheckPath(int delayMs, bool reflection = false, int channels = 1, bool changing = false)
+    private static void CheckPath(int delayMs, bool reflection = false, int channels = 1, bool changing = false, bool inverted = false)
     {
         using var aec = new RoomEchoCanceller(renderChannels: channels);
         var mixer = new CatRoomAudio.RoomPlayout { Echo = aec };
@@ -125,6 +129,8 @@ internal static class EchoCancellationTests
                 f = 0.85 * f + 3700 * (2 * random.NextDouble() - 1);
                 far[i] = tick < 800 ? (short)(gain * f) : (short)0;
             }
+            if (inverted)
+                for (int i = 0; i < Frame; ++i) far[2 * i + 1] = (short)-far[2 * i];
             mixer.Push("a", far);
             // WASAPI is allowed to split frames, including into uneven chunks.
             mixer.Read(speaker, 0, 378 * channels);
@@ -145,7 +151,7 @@ internal static class EchoCancellationTests
                          + history[(direct - 61 * 48) % history.Length] * .08;
                     if (tick >= 360 && tick < 400) transitionIn += echo * echo;
                 }
-                history[pos] = channels == 1 ? playback[i] : (short)((playback[i * 2] + playback[i * 2 + 1]) / 2);
+                history[pos] = channels == 1 ? playback[i] : inverted ? playback[2 * i] : (short)((playback[i * 2] + playback[i * 2 + 1]) / 2);
                 pos = (pos + 1) % history.Length;
                 // Swept vocal harmonics plus independent breath noise and a syllabic envelope.
                 n = 0.75 * n + 750 * (2 * random.NextDouble() - 1);
@@ -177,17 +183,53 @@ internal static class EchoCancellationTests
         double erle = 10 * Math.Log10(before / Math.Max(after, 1));
         var solo = Fidelity(near, speech);
         var dual = Fidelity(both, mixed);
-        Console.WriteLine($"AEC delay={delayMs}ms channels={channels} reflection={reflection} ERLE={erle:F1}dB solo={solo.Gain:F2}dB r={solo.Correlation:F3} double-talk={dual.Gain:F2}dB r={dual.Correlation:F3} latency={solo.Delay/48.0:F2}ms");
+        Console.WriteLine($"AEC delay={delayMs}ms channels={channels} reflection={reflection} inverted={inverted} ERLE={erle:F1}dB solo={solo.Gain:F2}dB r={solo.Correlation:F3} double-talk={dual.Gain:F2}dB r={dual.Correlation:F3} latency={solo.Delay/48.0:F2}ms");
         if (!aec.Active || !double.IsFinite(erle) || erle < 15 ||
             Math.Abs(solo.Gain) > 3 || solo.Correlation < 0.8 ||
             Math.Abs(dual.Gain) > 6 || dual.Correlation < 0.6)
             throw new InvalidOperationException("AEC attenuation or voice preservation failed");
     }
 
+    private static void Reference(short[] left, bool inverted, Span<float> mono)
+    {
+        if (!inverted)
+        {
+            RoomEchoCanceller.FoldReference(left, 1, mono);
+            return;
+        }
+        Span<short> stereo = stackalloc short[Frame * 2];
+        for (int i = 0; i < Frame; ++i)
+        {
+            stereo[2 * i] = left[i];
+            stereo[2 * i + 1] = (short)-left[i];
+        }
+        RoomEchoCanceller.FoldReference(stereo, 2, mono);
+    }
+
+    private static void CheckReferenceFold()
+    {
+        Span<short> play = stackalloc short[Frame * 2];
+        Span<float> mono = stackalloc float[Frame];
+        foreach (var (left, right, expected) in new[] {
+            (-32768, -32768, -32768f), (32767, -32768, 32767f), (0, 0, 0f),
+            (10000, -8800, 10000f), (0, 3001, 1500.5f), (400, 100, 250f) })
+        {
+            for (int i = 0; i < Frame; ++i)
+            {
+                play[2 * i] = (short)left;
+                play[2 * i + 1] = (short)right;
+            }
+            RoomEchoCanceller.FoldReference(play, 2, mono);
+            foreach (float value in mono)
+                if (value != expected) throw new InvalidOperationException("Incorrect echo reference fold");
+        }
+    }
+
     // Exercise the post-filter directly to distinguish its effect from the WebRTC AEC.
-    private static void CheckResidualGuard()
+    private static void CheckResidualGuard(bool inverted = false)
     {
         var guard = new RoomResidualEcho();
+        var mono = new float[Frame];
         var rng = new Random(12);
         var render = new short[Frame];
         var mic = new short[Frame];
@@ -205,7 +247,8 @@ internal static class EchoCancellationTests
                 if (tick is >= 20 and < 200) echoIn += (double)mic[i] * mic[i];
                 if (tick >= 200) voiceIn += (double)mic[i] * mic[i];
             }
-            guard.Reference(render, 1);
+            Reference(render, inverted, mono);
+            guard.Reference(mono);
             guard.Process(mic, true);
             foreach (int value in mic)
             {
@@ -215,15 +258,16 @@ internal static class EchoCancellationTests
         }
         double erle = 10 * Math.Log10(echoIn / Math.Max(1, echoOut));
         double loss = 10 * Math.Log10(voiceIn / Math.Max(1, voiceOut));
-        Console.WriteLine($"AEC residual only ERLE={erle:F1}dB double-talk loss={loss:F2}dB");
+        Console.WriteLine($"AEC residual inverted={inverted} ERLE={erle:F1}dB double-talk loss={loss:F2}dB");
         if (erle < 8 || Math.Abs(loss) > 1) throw new InvalidOperationException("Residual echo guard");
     }
 
     // Force a 20 dB double-talk over-suppression in the nonlinear stage, while
     // leaving a path-switching speaker reference and a dry control for comparison.
-    private static void CheckDoubleTalkProtection()
+    private static void CheckDoubleTalkProtection(bool inverted = false)
     {
         var guard = new RoomSpeechGuard();
+        var mono = new float[Frame];
         var far = new short[Frame];
         var capture = new short[Frame];
         var output = new short[Frame];
@@ -266,7 +310,8 @@ internal static class EchoCancellationTests
                 speech[pos] = (short)voice;
                 pos = (pos + 1) % speech.Length;
             }
-            guard.Reference(far, 1);
+            Reference(far, inverted, mono);
+            guard.Reference(mono);
             guard.Capture(capture, true);
             guard.Protect(output);
             for (int i = 0; i < Frame; ++i)
@@ -296,7 +341,7 @@ internal static class EchoCancellationTests
         double projection = (outputEcho - nearEcho * product / reference)
             / Math.Max(1, echoEnergy - nearEcho * nearEcho / reference);
         double echoGain = 20 * Math.Log10(Math.Max(1e-6, Math.Abs(projection)));
-        Console.WriteLine($"AEC speech guard injected={db(before):F2}dB protected={db(after):F2}dB " +
+        Console.WriteLine($"AEC speech guard inverted={inverted} injected={db(before):F2}dB protected={db(after):F2}dB " +
             $"r={correlation:F3} echo-projection={echoGain:F2}dB far-only residual energy={leaked:F0}");
         if (db(after) < -5 || db(after) > 2 || correlation < .90 || echoGain > -15 || erle < 30)
             throw new InvalidOperationException("Weak double-talk protection or false near speech");

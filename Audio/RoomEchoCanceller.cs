@@ -104,14 +104,38 @@ internal sealed class RoomEchoCanceller : IDisposable
         }
     }
 
+    // Shared by the two mono guards only. Never alter the native AEC or the actual playback.
+    internal static void FoldReference(ReadOnlySpan<short> play, int channels, Span<float> mono)
+    {
+        if (channels == 1)
+        {
+            for (int i = 0; i < FrameLength; ++i) mono[i] = play[i];
+            return;
+        }
+        long power = 0, sumPower = 0;
+        for (int i = 0; i < FrameLength; ++i)
+        {
+            long left = play[2 * i], right = play[2 * i + 1], sum = left + right;
+            power += left * left + right * right;
+            sumPower += sum * sum;
+            mono[i] = sum * .5f;
+        }
+        // The mid signal retained less than 1/8 of the mean per-channel power.
+        // Use a fixed side: alternating between similarly loud sides flips phase.
+        if (4 * sumPower < power)
+            for (int i = 0; i < FrameLength; ++i) mono[i] = play[2 * i];
+    }
+
     public void ProcessCapture(Span<short> samples)
     {
         if (samples.Length != FrameLength) throw new ArgumentException("Expected 10 ms of PCM.", nameof(samples));
+        Span<float> reference = stackalloc float[FrameLength];
         bool processedReference = false;
         for (int i = 0; _echo && i < QueueLength && TryRead(); i++)
         {
-            _residual?.Reference(_render.Data, RenderChannels);
-            _speech?.Reference(_render.Data, RenderChannels);
+            FoldReference(_render.Data, RenderChannels, reference);
+            _residual?.Reference(reference);
+            _speech?.Reference(reference);
             _module.ProcessReverseStream(_render);
             processedReference = true;
         }

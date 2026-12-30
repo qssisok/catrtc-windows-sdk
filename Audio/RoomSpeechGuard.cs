@@ -25,15 +25,14 @@ internal sealed class RoomSpeechGuard
 
     // Mirror the latest 190 ms in a circular buffer, allowing a contiguous 10 ms
     // comparison at any delay up to 180 ms, including across its wrap point.
-    internal void Reference(ReadOnlySpan<short> play, int channels)
+    internal void Reference(ReadOnlySpan<float> play)
     {
         for (int i = 0; i < Frame; i += Step)
         {
             float sum = 0;
             for (int j = 0; j < Step; ++j)
             {
-                int k = (i + j) * channels;
-                float v = channels == 1 ? play[k] : (play[k] + play[k + 1]) * .5f;
+                float v = play[i + j];
                 _far[_cursor + History] = _far[_cursor] = v;
                 ++_cursor;
                 sum += v;
