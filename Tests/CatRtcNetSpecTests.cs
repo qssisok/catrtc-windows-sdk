@@ -379,6 +379,14 @@ public static class CatRtcNetSpecTests
         var cfg = await gateway.FetchJoinConfigAsync(room);
         if (cfg.AppId != app || cfg.RoomId != room || cfg.MediaRoomId != media || handler.App != app ||
             handler.Auth != "Bearer ticket1" || handler.Seat != null) throw new Exception("Invalid app session");
+        var sdk = typeof(CatGatewayClient).Assembly;
+        var sdkVersion = ((System.Reflection.AssemblyInformationalVersionAttribute?)
+            Attribute.GetCustomAttribute(sdk, typeof(System.Reflection.AssemblyInformationalVersionAttribute)))?
+            .InformationalVersion.Split('+')[0];
+        if (string.IsNullOrEmpty(sdkVersion) || handler.Body.GetProperty("sdk_version").GetString() != sdkVersion ||
+            handler.Body.GetProperty("platform").GetString() != "windows")
+            throw new InvalidOperationException("SDK identification mismatch at join");
+        Console.WriteLine($"PASS Windows join reports SDK {sdkVersion}");
         await gateway.FetchRouteAsync(user, room);
         if (handler.App != app || handler.Auth != "Bearer ticket2") throw new Exception("Route credentials");
         await gateway.ReportFallbackAsync(cfg, 2001, "fixture");
