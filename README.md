@@ -1,6 +1,6 @@
 # CatRTC Windows SDK
 
-**Keke.CatRTC.Net 1.9.0 · .NET 8 · Windows x64**
+**Keke.CatRTC.Net 1.9.1 · .NET 8 · Windows x64**
 
 在 Windows 桌面应用中加入 CatRTC 语聊房，收听远端音轨，获得麦位授权后发布麦克风音频。与 Android、iOS 同房时，各端使用同一 AppID、同一业务房间 ID、同一服务商和一致的房间加密配置，每个终端使用独立的 UID 和短期 Token。
 
@@ -13,7 +13,7 @@
 ~~~powershell
 if (!(Test-Path .\nuget.config)) { dotnet new nugetconfig }
 dotnet nuget add source https://qssisok.github.io/catrtc-ios-sdk/nuget/index.json --name CatRTC --configfile .\nuget.config
-dotnet add package Keke.CatRTC.Net --version 1.9.0
+dotnet add package Keke.CatRTC.Net --version 1.9.1
 ~~~
 
 NuGet 会还原 Livekit.Rtc.Dotnet 0.1.8 和 NAudio、NAudio.Wasapi、NAudio.Asio 2.2.1。部署时保留 `dotnet publish -c Release -r win-x64` 的完整输出，包括 `livekit_ffi.dll`、`catrtc_livekit_ffi.dll` 和 `catrtc_rnnoise.dll`。也可从 [GitHub Releases](https://github.com/qssisok/catrtc-windows-sdk/releases) 下载对应版本的 nupkg，按 SHA256SUMS 校验后加入本地 NuGet 源。
@@ -228,6 +228,8 @@ bool listening = rtc.EnableInEarMonitoring(true);
 
 传入 `CatGatewayClient` 后，引擎使用当前房间 Token 以 Bearer 方式向 `v2/rtc/telemetry` 依次发送 `join`、周期性 `stats` 和 `leave`。无网关的 `new CatRtcEngine()` 仍可用业务下发的配置进房并接收本地快照，不会自动上传。采样目标间隔约一秒，网络或状态切换可能导致间隔变长。
 
+**1.9.1 连接核对**　建议先升级网关和水晶球。SDK 自动在入房、统计和离房时记录本地 LiveKit 参与者的 `ParticipantSid`（`participant_sid`），未知时省略。重连可能产生新 SID，待补报的旧样本保留原 SID。同一通话可包含多次连接。在水晶球的「通话调查」查看对应 SID 的服务端结束记录，结合后续连接判断是否重新入房。程序被强制关闭时可能没有客户端离房事件。
+
 每次显式进房生成新的随机 `CallId`，对应 `call_id`。自动恢复期间保持不变，也不会额外上报离房。每条事件含 `SampleSeq`（`sample_seq`），从进房事件的 1 开始递增，断网时允许缺号。需要按运营商分析时，宿主可在取得授权后设置 `CatGatewayClient.Carrier`。只提供品牌名，最多 48 个 UTF-8 字节。默认省略 `carrier`，SDK 不读取 SIM，也不推测运营商。
 
 - `JoinMs`（`join_ms`）和 `FirstAudioMs`（`first_audio_ms`）均从 SDK 开始连接计时，分别到首次连上媒体房、首次收到非空远端解码帧。后者包含等待对方开麦的时间，静音帧也计入。两个值使用单调时钟，自动重连不重置。首帧前省略后者。
@@ -267,6 +269,6 @@ Windows x64 自动测试用延迟和反射路径模拟外放回声，分别测�
 
 ## 从源码构建
 
-在仓库根目录使用 Python 3.12 运行 `python NativeAudio/prepare.py artifacts/native Keke.CatRTC.Net.1.9.0.nupkg`，从已下载的版本包恢复原生库并校验 SHA-256。省略最后一个参数时使用已认证的 GitHub CLI 下载锁定的构建产物，过期后改从对应 Release 恢复。再执行 `dotnet pack CatRTC.Net.csproj -c Release -o artifacts`。
+在仓库根目录使用 Python 3.12 运行 `python NativeAudio/prepare.py artifacts/native Keke.CatRTC.Net.1.9.1.nupkg`，从已下载的版本包恢复原生库并校验 SHA-256。省略最后一个参数时使用已认证的 GitHub CLI 下载锁定的构建产物，过期后改从对应 Release 恢复。再执行 `dotnet pack CatRTC.Net.csproj -c Release -o artifacts`。
 
 [原生构建流程](.github/workflows/native-audio.yml) 固定了上游 LiveKit 提交、Rust 工具链、WebRTC 压缩包和 [Xiph RNNoise v0.1](https://github.com/xiph/rnnoise/tree/v0.1) 源码校验值。模型编译在独立的本地库内，无需运行时下载。`NativeAudio/` 包含修改源码、构建和校验脚本。NuGet 的 `build-spec/` 和 `licenses/` 包含对应代码、构建信息和第三方许可。`osx-arm64` 运行库仅供相同 .NET 媒体核心联调，Windows 端点仍须在 Windows 上验证。

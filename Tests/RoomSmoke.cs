@@ -84,8 +84,12 @@ internal static class RoomSmoke
             .GetValue(a.Engine)!;
         var live = (LiveKit.Rtc.Room)state.GetType().GetField("Room", BindingFlags.Instance |
             BindingFlags.NonPublic)!.GetValue(state)!;
+        Check(!string.IsNullOrWhiteSpace(first.ParticipantSid) && first.ParticipantSid == live.LocalParticipant?.Sid,
+            "sample identifies the local participant, not its publication");
         await live.SimulateScenarioAsync(LiveKit.Proto.SimulateScenarioKind.SimulateFullReconnect, ct);
         await UntilAsync(() => a.Reconnected && a.Last is { ReconnectCount: 1 }, ct);
+        Check(!string.IsNullOrWhiteSpace(a.Last!.ParticipantSid) && a.Last.ParticipantSid == live.LocalParticipant?.Sid,
+            "sample reflects the current participant after native reconnect");
         Check(a.Last!.CallId == first.CallId && a.Last.JoinMs == first.JoinMs &&
             a.Last.FirstAudioMs == first.FirstAudioMs && a.Last.SampleSeq > first.SampleSeq,
             "automatic recovery preserves call sequence and first audio");

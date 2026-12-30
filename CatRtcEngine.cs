@@ -179,7 +179,9 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                     joined = s;
                     Schedule(s);
                     if (_gateway != null) s.Reports = new TelemetryOutbox();
-                    s.Reporting = Task.Run(() => ReportAsync(s));
+                    // Capture this connection before the reporting task can race a reconnect.
+                    var joinedSid = s.Room.LocalParticipant?.Sid;
+                    s.Reporting = Task.Run(() => ReportAsync(s, joinedSid));
                     s.WatchingAudio = Task.Run(() => WatchAudioAsync(s));
                     if (_gateway != null) s.WatchingRoute = Task.Run(() => WatchRouteAsync(s));
                     break;
@@ -620,13 +622,14 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
         }
     }
 
-    private async Task ReportAsync(Session s)
+    private async Task ReportAsync(Session s, string? joinedSid)
     {
         var ct = s.Life.Token;
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
         QueueReport(s, "join", s.Call.Stamp(new CatMediaSample(CatRole.Audience, true, AudioMode: s.Audio.Mode,
             Route: s.Audio.Route, SampleRateHz: s.Audio.SampleRateHz)
         {
+            ParticipantSid = joinedSid,
             RequestedChannels = s.Channels.Requested,
             ChannelFallback = s.Channels.Fallback
         }));
@@ -648,6 +651,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                 if (s.Migrating || s.NativeReconnect ||
                     s.Room.ConnectionState != LiveKit.Proto.ConnectionState.ConnConnected) continue;
                 sampledRoom = s.Room;
+                var participantSid = sampledRoom.LocalParticipant?.Sid;
                 rtp = s.Rtp;
                 subscriptions = Interlocked.Read(ref s.Subscriptions);
                 intent = Interlocked.Read(ref s.Intent);
@@ -677,6 +681,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
                     RenderedFrames: meter.RenderedFrames, RenderedLevel: meter.RenderedLevel,
                     AecEnabled: measured ? diagnostics?.Aec ?? s.Audio.AecEnabled : null)
                 {
+                    ParticipantSid = participantSid,
                     RequestedChannels = s.Channels.Requested,
                     ChannelFallback = s.Channels.Fallback,
                     PlayoutChannels = s.Audio.PlayoutChannels,
@@ -699,6 +704,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
             catch (Exception) when (!ct.IsCancellationRequested) { Notify(s, () => OnTelemetryError?.Invoke("stats_unavailable")); }
             if (!ReferenceEquals(sampledRoom, s.Room) || Volatile.Read(ref s.Rejoining) != 0 ||
                 s != _session || !s.Ready || intent != Interlocked.Read(ref s.Intent) ||
+                s.NativeReconnect || sample.ParticipantSid != sampledRoom.LocalParticipant?.Sid ||
                 s.Role != sample.Role || s.VoiceMuted != sample.Muted ||
                 s.Room.ConnectionState != LiveKit.Proto.ConnectionState.ConnConnected ||
                 subscriptions != Interlocked.Read(ref s.Subscriptions)) continue;
@@ -726,6 +732,8 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
     private async Task CloseAsync(Session s)
     {
         bool leave = s.Ready;
+        // DisconnectAsync releases the local participant. Do not look it up in the outbox.
+        string? leavingSid = leave ? s.Room.LocalParticipant?.Sid : null;
         s.Ready = false;
         s.Block();
         s.Life.Cancel();
@@ -756,7 +764,7 @@ public sealed partial class CatRtcEngine : ICatRtcEngine
             Cleanup(() => ReleaseMic(s));
             Cleanup(s.Room.Dispose);
             if (s == _session) _session = null;
-            if (leave) QueueReport(s, "leave", s.Call.Stamp(new CatMediaSample(s.Role, true)));
+            if (leave) QueueReport(s, "leave", s.Call.Stamp(new CatMediaSample(s.Role, true) { ParticipantSid = leavingSid }));
             if (s.Reports != null) await s.Reports.FinishAsync().ConfigureAwait(false);
             if (failed) System.Diagnostics.Trace.TraceWarning("CatRTC: incomplete session cleanup.");
         }

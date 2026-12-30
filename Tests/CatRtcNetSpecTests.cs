@@ -575,27 +575,30 @@ public static class CatRtcNetSpecTests
 
         await gateway.ReportTelemetryAsync(session, "leave", null);
         if (handler.Body.GetProperty("event").GetString() != "leave" ||
+            handler.Body.TryGetProperty("participant_sid", out _) ||
             handler.Body.TryGetProperty("tx_bitrate_kbps", out _) || handler.Body.TryGetProperty("audio_level", out _))
             throw new InvalidOperationException("Leave contained stale metrics");
         if (handler.Body.TryGetProperty("carrier", out _)) throw new InvalidOperationException("Carrier inferred.");
         var call = new CallMeasurements();
         call.Connected();
-        var join = call.Stamp(new CatMediaSample(CatRole.Audience, true));
+        var join = call.Stamp(new CatMediaSample(CatRole.Audience, true) { ParticipantSid = "PA_first" });
         if (join is not { SampleSeq: 1, JoinMs: >= 0, FirstAudioMs: null, ReconnectCount: 0 } ||
             !Guid.TryParse(join.CallId, out _) || new CallMeasurements().Stamp(sample).CallId == join.CallId)
             throw new InvalidOperationException("Invalid call identity or initial timing");
         handler.Response = new { code = 0, data = new { rejoin_required = "true" } };
         if (await regional.ReportAndCheckRouteAsync(located, "join", join, default) ||
+            handler.Body.GetProperty("participant_sid").GetString() != "PA_first" ||
             handler.Body.GetProperty("sample_seq").GetInt64() != 1 ||
             handler.Body.GetProperty("carrier").GetString() != regional.Carrier ||
             handler.Body.TryGetProperty("first_audio_ms", out _) ||
             handler.Body.TryGetProperty("node_id", out _) || handler.Body.TryGetProperty("region", out _))
             throw new InvalidOperationException("Invalid telemetry join or malformed migration flag accepted.");
         call.Decoded();
-        var stats = call.Stamp(sample with { EmittedSamples = 48000 });
+        var stats = call.Stamp(sample with { EmittedSamples = 48000, ParticipantSid = join.ParticipantSid });
         handler.Response = new { code = 0, data = new { rejoin_required = true } };
         var delivery = new TelemetryOutbox.Delivery(1760000000000, 2, true);
         if (!await regional.ReportAndCheckRouteAsync(located, "stats", stats, default, delivery) ||
+            handler.Body.GetProperty("participant_sid").GetString() != "PA_first" ||
             handler.Body.GetProperty("sampled_at_ms").GetInt64() != delivery.SampledAtMs ||
             handler.Body.GetProperty("upload_attempt").GetInt32() != 2 ||
             !handler.Body.GetProperty("replayed").GetBoolean() ||
@@ -608,14 +611,31 @@ public static class CatRtcNetSpecTests
         call.Connected();
         call.Decoded();
         handler.Response = new { code = 0 };
-        if (await regional.ReportAndCheckRouteAsync(located, "leave", call.Stamp(stats), default) ||
+        var recovered = call.Stamp(stats with { ParticipantSid = "PA_rejoined" });
+        if (await regional.ReportAndCheckRouteAsync(located, "stats", recovered, default) ||
+            handler.Body.GetProperty("participant_sid").GetString() != "PA_rejoined" ||
             handler.Body.GetProperty("sample_seq").GetInt64() != 3 ||
+            handler.Body.GetProperty("call_id").GetString() != join.CallId)
+            throw new InvalidOperationException("Reconnect changed logical call or retained old transport.");
+        // A backlog predating the reconnect must keep the connection identity at sampling time.
+        await regional.ReportAndCheckRouteAsync(located, "stats", stats, default, delivery);
+        if (handler.Body.GetProperty("participant_sid").GetString() != "PA_first" ||
+            handler.Body.GetProperty("sample_seq").GetInt64() != 2 ||
+            !handler.Body.GetProperty("replayed").GetBoolean())
+            throw new InvalidOperationException("Replay incorrectly migrated to the new participant.");
+        if (await regional.ReportAndCheckRouteAsync(located, "leave", call.Stamp(recovered), default) ||
+            handler.Body.GetProperty("participant_sid").GetString() != "PA_rejoined" ||
+            handler.Body.GetProperty("sample_seq").GetInt64() != 4 ||
             handler.Body.GetProperty("call_id").GetString() != join.CallId ||
             handler.Body.GetProperty("join_ms").GetInt64() != join.JoinMs ||
             handler.Body.GetProperty("first_audio_ms").GetInt64() != stats.FirstAudioMs ||
             handler.Body.GetProperty("reconnect_count").GetInt32() != 1 ||
             handler.Body.TryGetProperty("emitted_samples", out _) || handler.Body.TryGetProperty("audio_level", out _))
             throw new InvalidOperationException("Leave metadata incorrectly reset or stale media retained.");
+        await regional.ReportTelemetryAsync(located, "stats", stats with { ParticipantSid = " " });
+        if (handler.Body.TryGetProperty("participant_sid", out _))
+            throw new InvalidOperationException("Unknown participant identifier was not omitted.");
+        Console.WriteLine("PASS participant SID on join, stats, reconnect, replay and leave");
     }
 
     private static async Task VerifyRejectedJoinAsync()

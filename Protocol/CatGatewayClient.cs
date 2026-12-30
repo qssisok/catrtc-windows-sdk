@@ -250,6 +250,7 @@ public sealed class CatGatewayClient : IDisposable
             @event = evt,
             carrier = Carrier,
             call_id = call?.CallId,
+            participant_sid = string.IsNullOrWhiteSpace(call?.ParticipantSid) ? null : call.ParticipantSid,
             sample_seq = call?.SampleSeq,
             sampled_at_ms = delivery?.SampledAtMs,
             upload_attempt = delivery?.Attempt,

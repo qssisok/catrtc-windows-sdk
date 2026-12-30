@@ -27,6 +27,8 @@ public sealed record CatMediaSample(
     long RenderedFrames = 0)
 {
     public string? CallId { get; init; }
+    /// <summary>Local LiveKit participant at sample time. May change within the same call.</summary>
+    public string? ParticipantSid { get; init; }
     public long? SampleSeq { get; init; }
     public long? JoinMs { get; init; }
     public long? FirstAudioMs { get; init; }
