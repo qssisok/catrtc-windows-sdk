@@ -1,5 +1,9 @@
 # CatRTC Windows SDK 版本记录
 
+## 1.9.7
+
+- 与 iOS 兼容性补丁同步 SDK、取票与遥测版本。Windows 沿用 1.9.6 的接口、媒体音、音频处理和原生库。
+
 ## 1.9.6
 
 - 与 iOS、Android 同步版本。Windows 入房取票和水晶球中的 SDK 版本更新为 1.9.6。
