@@ -1,5 +1,11 @@
 # CatRTC Windows SDK 版本记录
 
+## 1.9.4
+
+- 新增 `CatGatewayClient.FromBusinessToken`。提供 HTTPS 网关根地址、AppID 和短期业务 Token 即可读取用户与房间，按票中的多人或一对一语音场景申请媒体凭证。
+- 新增 `BusinessRoomId` 和 `UpdateBusinessToken`。仅允许同应用、同用户、同房间和同场景换票，失败保留原票。换票后调用 `RenewTokenAsync`，发布权由服务端裁决。
+- 保留原有 UID、取票回调及代理前缀接入方式。音频、媒体凭证与遥测协议保持兼容。
+
 ## 1.9.3
 
 - 与 iOS、Android 同步发布。入房取票时上报的 SDK 版本随 NuGet 包升级到 1.9.3。保留 1.9.2 的音频实现和 API，普通语聊兼容 1.9.1 网关。

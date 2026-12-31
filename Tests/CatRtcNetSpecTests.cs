@@ -75,6 +75,7 @@ public static class CatRtcNetSpecTests
         VerifyRtpCounters();
         await VerifyGatewayAsync().ConfigureAwait(false);
         await VerifyApplicationAsync().ConfigureAwait(false);
+        await BusinessTokenTests.RunAsync().ConfigureAwait(false);
         await VerifyRejectedJoinAsync().ConfigureAwait(false);
     }
 
@@ -331,7 +332,7 @@ public static class CatRtcNetSpecTests
             throw new InvalidOperationException("RTP deltas, units or reset handling mismatch");
     }
 
-    private sealed class StubGateway : HttpMessageHandler
+    internal sealed class StubGateway : HttpMessageHandler
     {
         public required object Response { get; set; }
         public JsonElement Body { get; private set; }
@@ -350,7 +351,7 @@ public static class CatRtcNetSpecTests
             Seat = request.Headers.TryGetValues("X-Keke-On-Mic", out var seats) ? seats.Single() : null;
             if (request.Method == HttpMethod.Get)
             {
-                if (request.RequestUri?.Query != "?room_id=880192" || Path != "/client/v2/rtc/route")
+                if (request.RequestUri?.Query != "?room_id=880192" || Path is not ("/client/v2/rtc/route" or "/v2/rtc/route"))
                     throw new InvalidOperationException("Invalid route request");
             }
             else Body = await request.Content!.ReadFromJsonAsync<JsonElement>(cancellationToken: ct);

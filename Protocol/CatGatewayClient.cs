@@ -44,7 +44,12 @@ public sealed class CatGatewayClient : IDisposable
 
         _baseUri = new Uri(baseUri.AbsoluteUri.TrimEnd('/') + "/");
         _disposeHttp = httpClient is null;
-        _http = httpClient ?? new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+        _http = httpClient ?? new HttpClient(new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            RequestHeaderEncodingSelector = (header, _) =>
+                header.Equals("X-Keke-UID", StringComparison.OrdinalIgnoreCase) ? System.Text.Encoding.UTF8 : null
+        })
         {
             Timeout = TimeSpan.FromSeconds(4)
         };
@@ -72,7 +77,43 @@ public sealed class CatGatewayClient : IDisposable
         (AppId, UserId, _appProvider, _development) = (appId, uid, tokenProvider, allowInsecureDevelopment);
     }
 
+    private readonly BusinessRoomTicket? _businessTicket;
+
+    /// <summary>Business room bound by FromBusinessToken, or null for the existing provider-based clients.</summary>
+    public string? BusinessRoomId => _businessTicket?.Room;
+
+    /// <summary>Use an HTTPS origin, public AppID and raw short-lived business JWT from the host server.
+    /// The gateway verifies credentials and grants access. Plain HTTP is for isolated development only.</summary>
+    public static CatGatewayClient FromBusinessToken(Uri baseUri, string appId, string businessToken,
+        bool allowInsecureDevelopment = false)
+    {
+        ArgumentNullException.ThrowIfNull(baseUri);
+        // Check the original path too. Uri may already have reduced /prefix/.. to /.
+        var url = baseUri.OriginalString;
+        var authority = url.EndsWith('/') ? url[..^1] : url;
+        if (!baseUri.IsAbsoluteUri || (baseUri.Scheme != "https" && !(allowInsecureDevelopment && baseUri.Scheme == "http")) ||
+            !url.StartsWith(baseUri.Scheme + "://", StringComparison.OrdinalIgnoreCase) ||
+            url.Any(c => char.IsWhiteSpace(c) || char.IsControl(c) || c is '@' or '\\' or '?' or '#') ||
+            baseUri.Host.Length == 0 || baseUri.Port == 0 || baseUri.AbsolutePath != "/" ||
+            authority.AsSpan(baseUri.Scheme.Length + 3).Contains('/') || authority.EndsWith(':'))
+            throw new ArgumentException("Expected a gateway origin without a path or credentials.", nameof(baseUri));
+        if (appId is not { Length: >= 8 and <= 32 } || !appId.All(char.IsAsciiLetterOrDigit))
+            throw new ArgumentException("Invalid CatRTC AppID.", nameof(appId));
+        var ticket = BusinessRoomTicket.Read(appId, businessToken)
+            ?? throw new ArgumentException("Invalid or expired business ticket.", nameof(businessToken));
+        return new CatGatewayClient(baseUri, appId, ticket, allowInsecureDevelopment);
+    }
+
+    internal CatGatewayClient(Uri baseUri, string appId, BusinessRoomTicket ticket, bool development,
+        HttpClient? httpClient = null)
+        : this(baseUri, appId, ticket.Uid, ticket.ProvideAsync, development, httpClient) => _businessTicket = ticket;
+
+    /// <summary>Replace the business ticket for the same app, user, room and scene.
+    /// On success call CatRtcEngine.RenewTokenAsync to exchange the new ticket for media credentials.</summary>
+    public bool UpdateBusinessToken(string businessToken) => _businessTicket?.Update(AppId!, businessToken) == true;
+
     internal bool Owns(CatRtcConfig session) => session.AppId == AppId &&
+        (BusinessRoomId == null || BusinessRoomId == session.RoomId) &&
         (AppId == null || UserId == session.Uid && !string.IsNullOrWhiteSpace(session.MediaRoomId));
 
     /// <summary>Exchange the current business ticket for this room. Repeat before expiry.</summary>
@@ -134,6 +175,8 @@ public sealed class CatGatewayClient : IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(uid);
         ArgumentException.ThrowIfNullOrWhiteSpace(roomId);
         if (AppId != null && UserId != uid) throw new ArgumentException("User does not match this application client.");
+        if (BusinessRoomId != null && BusinessRoomId != roomId)
+            throw new ArgumentException("Room does not match this business ticket.", nameof(roomId));
         var req = new HttpRequestMessage(HttpMethod.Post, new Uri(_baseUri, path));
         if (AppId != null) req.Headers.Add("X-CatRTC-App-ID", AppId);
         req.Headers.Add("X-Keke-UID", uid);
@@ -159,7 +202,7 @@ public sealed class CatGatewayClient : IDisposable
         req.Content = JsonContent.Create(new
         {
             room_id = roomId,
-            scene,
+            scene = _businessTicket?.Scene ?? scene,
             platform = "windows",
             sdk_version = (Attribute.GetCustomAttribute(typeof(CatGatewayClient).Assembly,
                 typeof(System.Reflection.AssemblyInformationalVersionAttribute)) as System.Reflection.AssemblyInformationalVersionAttribute)?
@@ -180,7 +223,11 @@ public sealed class CatGatewayClient : IDisposable
 
     public Task<CatFallbackDecision> ReportFallbackAsync(CatRtcConfig config, int errorCode, string detail,
         int rttMs = -1, CancellationToken ct = default)
-        => ReportFallbackCoreAsync(config.Uid, config.RoomId, config.RouteVersion, errorCode, detail, rttMs, false, ct);
+    {
+        if (_businessTicket != null && !Owns(config))
+            throw new ArgumentException("Session does not match this business ticket.", nameof(config));
+        return ReportFallbackCoreAsync(config.Uid, config.RoomId, config.RouteVersion, errorCode, detail, rttMs, false, ct);
+    }
 
     public Task<CatFallbackDecision> ReportFallbackAsync(
         string uid,
