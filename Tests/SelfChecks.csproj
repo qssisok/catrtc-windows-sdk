@@ -6,6 +6,6 @@
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Keke.CatRTC.Net" Version="[1.9.5]" />
+    <PackageReference Include="Keke.CatRTC.Net" Version="[1.9.6]" />
   </ItemGroup>
 </Project>

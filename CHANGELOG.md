@@ -1,5 +1,10 @@
 # CatRTC Windows SDK 版本记录
 
+## 1.9.6
+
+- 与 iOS、Android 同步版本。Windows 入房取票和水晶球中的 SDK 版本更新为 1.9.6。
+- 本次外放双讲和接收缓冲优化适用于 iOS 和 Android。Windows 保留 1.9.5 的接口、音频处理和原生库，更新 NuGet 包后重新构建即可。
+
 ## 1.9.5
 
 - 与 iOS、Android 同步版本。Windows 入房取票及水晶球中的 SDK 标识更新为 1.9.5。
