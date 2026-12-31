@@ -1,5 +1,10 @@
 # CatRTC Windows SDK 版本记录
 
+## 1.9.5
+
+- 与 iOS、Android 同步版本。Windows 入房取票及水晶球中的 SDK 标识更新为 1.9.5。
+- 保留 1.9.4 的接口、业务 Token 续票方式、音频实现及原生库。升级时只需更新 NuGet 包并重新构建。
+
 ## 1.9.4
 
 - 新增 `CatGatewayClient.FromBusinessToken`。提供 HTTPS 网关根地址、AppID 和短期业务 Token 即可读取用户与房间，按票中的多人或一对一语音场景申请媒体凭证。
